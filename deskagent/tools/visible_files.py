@@ -1,0 +1,567 @@
+"""Screen mode, strictly visible: files and folders are made through the apps on screen, key by key.
+
+- desktop.make_folder: File Explorer, Ctrl+Shift+N, the name typed in.
+- desktop.write_file: Notepad, every character typed, saved through the Save As box.
+- desktop.type_table: rows typed into the active app (Excel, Word tables) with Tab and Enter.
+- desktop.save_as: the app's own Save As box, the path typed in.
+Every write stays inside the DeskAgent workspace or an approved coding folder, and replacing a file that
+already exists needs the user's approval.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Literal
+
+from pydantic import Field
+
+from deskagent.computer.backend import WindowInfo
+from deskagent.core.errors import ApprovalRequired, EnvironmentProblem, PermissionDenied
+from deskagent.security.file_access import resolve_user_path
+from deskagent.tools.base import Tool, ToolArgs, ToolContext, ToolRegistry, ToolResult
+from deskagent.tools.desktop import _checkpoint, _control, _desktop, _human, find_window
+from deskagent.tools.visible_open import is_front
+
+WAIT_STEPS = 40  # x 0.25 s
+CODE_SUFFIXES = frozenset({".py", ".js", ".ts", ".jsx", ".tsx", ".html", ".htm", ".css", ".scss", ".json", ".md",
+                           ".toml", ".yml", ".yaml", ".sql", ".sh", ".ps1", ".bat", ".java", ".c", ".cpp", ".h",
+                           ".cs", ".go", ".rs", ".php", ".rb", ".kt", ".swift", ".vue", ".svelte", ".env.example",
+                           ".ini", ".cfg", ".xml", ".txt"})
+
+
+def writable_path(ctx: ToolContext, raw: str) -> Path:
+    """Where a visible write may go: an approved coding folder or the DeskAgent workspace."""
+    target = Path(raw).expanduser()
+    if not target.is_absolute():
+        target = _relative_target(ctx, raw)
+    target = target.resolve()
+    if ctx.code is not None:
+        try:
+            from deskagent.coding.roots import NO_WRITE_DIRS, is_secret_file
+
+            for root in ctx.code.roots.roots():
+                if target == root or root in target.parents:
+                    rel = target.relative_to(root).parts
+                    if any(part in NO_WRITE_DIRS for part in rel) or is_secret_file(target):
+                        raise PermissionDenied(f"{target} is a protected location (secrets, .git, ...).")
+                    return target
+        except PermissionDenied:
+            raise
+        except Exception:  # noqa: BLE001
+            pass
+    return ctx.policy.check_write(target)
+
+
+HOME_FOLDERS = ("documents", "desktop", "downloads", "pictures", "music", "videos", "onedrive")
+
+
+def _relative_target(ctx: ToolContext, raw: str) -> Path:
+    """A relative path is inside the workspace, unless it already names a home folder: then it is taken from
+    the home folder, so "Documents/DeskAgent/demo" never becomes Documents/DeskAgent/Documents/DeskAgent/demo."""
+    parts = [p for p in raw.replace("\\", "/").split("/") if p not in ("", ".")]
+    if ctx.workspace is None or (parts and parts[0].lower() in HOME_FOLDERS + ("~",)):
+        return resolve_user_path("/".join(parts), ctx.home)
+    workspace = Path(ctx.workspace)
+    if parts and parts[0].lower() == workspace.name.lower():
+        parts = parts[1:]  # "DeskAgent/demo" means the workspace's demo folder
+    return workspace.joinpath(*parts) if parts else workspace
+
+
+def _wait_for(ctx: ToolContext, check, steps: int = WAIT_STEPS):
+    for _ in range(steps):
+        found = check()
+        if found:
+            return found
+        ctx.token.sleep(0.25)
+    return check()
+
+
+def _new_window(ctx: ToolContext, before: set[int], process: str) -> WindowInfo | None:
+    desktop = _desktop(ctx)
+    return _wait_for(ctx, lambda: next((w for w in desktop.list_windows()
+                                        if w.handle not in before and w.process.lower() == process), None))
+
+
+def _dialog(ctx: ToolContext, owner: WindowInfo, words: tuple[str, ...], steps: int = 20) -> WindowInfo | None:
+    """The box the app just opened: a window of the same app whose title has one of ``words``, or else
+    whatever new window of that app is now in front."""
+    desktop = _desktop(ctx)
+    process = owner.process.lower()
+
+    def find():
+        for w in desktop.list_windows():
+            if w.process.lower() == process and w.handle != owner.handle \
+                    and any(x in w.title.lower() for x in words):
+                return w
+        active = desktop.active_window()
+        if active is not None and active.handle != owner.handle and active.process.lower() == process:
+            return active
+        return None
+
+    return _wait_for(ctx, find, steps=steps)
+
+
+def _box_already_open(ctx: ToolContext, owner: WindowInfo, words: tuple[str, ...]) -> WindowInfo | None:
+    """The app's box is already in front (opened by an earlier key press that was slow): never press again."""
+    from deskagent.tools.desktop import is_own_box
+
+    desktop = _desktop(ctx)
+    active = desktop.active_window()
+    if active is None or active.handle == owner.handle or not is_own_box(desktop, active, owner):
+        return None
+    return active if any(x in active.title.lower() for x in words) else None
+
+
+START_SCREEN_TITLES = frozenset({"excel", "microsoft excel", "word", "microsoft word", "powerpoint",
+                                 "microsoft powerpoint"})
+OFFICE_PROCESSES = frozenset({"excel.exe", "winword.exe", "powerpnt.exe"})
+
+
+def _wait_for_document(ctx: ToolContext, owner: WindowInfo) -> WindowInfo:
+    """Excel, Word and PowerPoint show a start screen titled just "Excel" for a moment after Ctrl+N, and F12 does
+    nothing there (task #63: Save As "did not open"). Wait for the real document window first."""
+    if owner.process.lower() not in OFFICE_PROCESSES or owner.title.strip().lower() not in START_SCREEN_TITLES:
+        return owner
+    desktop = _desktop(ctx)
+
+    def ready():
+        windows = desktop.list_windows()
+        same = next((w for w in windows if w.handle == owner.handle), None)
+        if same is not None and same.title.strip().lower() not in START_SCREEN_TITLES:
+            return same
+        return next((w for w in windows if w.process.lower() == owner.process.lower()
+                     and w.title.strip().lower() not in START_SCREEN_TITLES and " - " in w.title), None)
+
+    return _wait_for(ctx, ready, steps=60) or owner  # up to 15 seconds
+
+
+def type_into_save_box(ctx: ToolContext, owner: WindowInfo, target: Path, open_keys: list[str],
+                       overwrite: bool) -> None:
+    """Open the app's Save As box with ``open_keys`` and type the full path, the way a person does."""
+    from deskagent.tools.visible_open import activate, press_into, type_into
+
+    human = _human(ctx, owner.process)
+    owner = _wait_for_document(ctx, owner)
+    owner = activate(ctx, owner)
+    words = ("save as", "save")
+    box = _box_already_open(ctx, owner, words)
+    if box is None:
+        press_into(ctx, owner, open_keys)
+        box = _dialog(ctx, owner, words, steps=24)  # six seconds
+        if box is None:
+            # The app may have been busy and ignored the key (a file being created, a start screen leaving). Look
+            # once more, then press the same keys one more time and wait longer.
+            owner = activate(ctx, owner)
+            box = _box_already_open(ctx, owner, words)
+            if box is None:
+                press_into(ctx, owner, open_keys)
+                box = _dialog(ctx, owner, words, steps=40)  # ten seconds
+    if box is None:
+        raise EnvironmentProblem(f"The Save As box did not open in “{owner.title}”.")
+    human.settle(box.rect)
+    box = activate(ctx, box)
+    press_into(ctx, box, ["ctrl", "a"])
+    type_into(ctx, box, f'"{target}"')  # quotes keep the exact name and extension
+    press_into(ctx, box, ["enter"])
+    if overwrite:
+        confirm = _dialog(ctx, owner, ("confirm", "replace", "already exists"))
+        if confirm is not None:
+            confirm = activate(ctx, confirm)
+            press_into(ctx, confirm, ["alt", "y"])
+    if not _wait_for(ctx, target.exists):
+        raise EnvironmentProblem(f"{target.name} was not saved (the Save As box may be showing a message).")
+
+
+def check_time_to_type(ctx: ToolContext, text: str, process: str, what: str, *, per_line_extra: int = 0) -> None:
+    """Typing is slow on purpose (1-3 keys a second). Refuse to start typing something that cannot be finished in the
+    time asked for (task #60 ran 30 minutes on a 15-minute job), and say how much would fit."""
+    if ctx.deadline is None or ctx.speed is None:
+        return
+    import time
+
+    params = ctx.speed(process)
+    chars = len(text) + per_line_extra * text.count("\n")
+    need = params.seconds_to_type(chars)
+    if need <= 0:
+        return
+    left = max(0.0, ctx.deadline - time.monotonic())
+    if need <= left:
+        return
+    per_char = params.seconds_to_type(1)
+    fits = int(left / per_char) if per_char else 0
+    if fits < 150:
+        raise EnvironmentProblem(f"Typing {what} would take about {need / 60:.0f} minutes at human speed, and only "
+                                 f"{left / 60:.0f} minutes are left. Do not start another file: stop now with a short "
+                                 "summary of what was done and what is left.")
+    raise EnvironmentProblem(f"Typing {what} (~{len(text)} characters) would take about {need / 60:.0f} minutes at human "
+                             f"speed, but only {left / 60:.0f} minutes are left. Write a shorter version (about "
+                             f"{fits} characters, with fewer comments and blank lines) or split it across files.")
+
+
+def _made(ctx: ToolContext, target: Path) -> None:
+    if ctx.made_files is not None:
+        ctx.made_files.add(str(target.resolve()))
+
+
+def _replacing(ctx: ToolContext, target: Path) -> None:
+    """Replacing an existing file needs your approval, unless this same task created it (e.g. to fix a typo)."""
+    if ctx.made_files is not None and str(target.resolve()) in ctx.made_files:
+        return
+    if target.exists() and not ctx.approved:
+        raise ApprovalRequired(f"{target.name} already exists; replacing it needs your approval.",
+                               action_type="destructive", summary=f"Replace the existing file {target}",
+                               details={"path": str(target)})
+
+
+# ───────────── folders ─────────────
+
+class MakeFolderArgs(ToolArgs):
+    path: str = Field(description="Folder to create, e.g. C:/Projects/myshop/app (in an approved coding folder "
+                                  "or the DeskAgent workspace)")
+
+
+def make_folder_on_screen(ctx: ToolContext, target: Path) -> list[str]:
+    """Create missing folders one by one in File Explorer. Returns the names created."""
+    if target.is_dir():
+        return []
+    missing: list[str] = []
+    base = target
+    while not base.exists():
+        missing.insert(0, base.name)
+        base = base.parent
+    from deskagent.tools.visible_open import explorer_at
+
+    from deskagent.tools.visible_open import activate, press_into, type_into
+
+    window = explorer_at(ctx, base)  # Windows+E, the path typed in the address bar
+    with _control(ctx):
+        window = activate(ctx, window)
+        human = _human(ctx, window.process)
+        human.settle(window.rect)
+        current = base
+        for name in missing:
+            _checkpoint(ctx)
+            press_into(ctx, window, ["ctrl", "shift", "n"])
+            human.settle(window.rect)
+            type_into(ctx, window, name)
+            press_into(ctx, window, ["enter"])
+            current = current / name
+            if not _wait_for(ctx, current.is_dir):
+                raise EnvironmentProblem(f"File Explorer did not create the folder {current}.")
+            press_into(ctx, window, ["enter"])  # open it, so the next one is made inside
+            human.settle(window.rect)
+        press_into(ctx, window, ["ctrl", "w"])  # close this Explorer window
+    return missing
+
+
+class MakeFolder(Tool):
+    name = "desktop.make_folder"
+    risk = "write"
+    description = "Create a folder (and any missing parents) on screen in File Explorer, typing each name."
+    Args = MakeFolderArgs
+
+    def run(self, args: MakeFolderArgs, ctx: ToolContext) -> ToolResult:
+        target = writable_path(ctx, args.path)
+        made = make_folder_on_screen(ctx, target)
+        return ToolResult(True, f"{target} {'created on screen: ' + ', '.join(made) if made else 'already existed'}.",
+                          {"path": str(target)})
+
+    def verify(self, args, result, ctx) -> bool:
+        return result.ok and Path(result.data["path"]).is_dir()
+
+
+# ───────────── files typed in Notepad ─────────────
+
+def type_code_lines(ctx: ToolContext, window, content: str) -> None:
+    """Type code line by line in an editor that may indent by itself: after each Enter, Shift+Home selects any
+    indentation the editor added, and the line's own text (with its exact indentation) is typed over it, so the
+    saved file is exactly what was meant."""
+    from deskagent.tools.visible_open import press_into, type_into
+
+    lines = content.replace("\r\n", "\n").split("\n")
+    for index, line in enumerate(lines):
+        _checkpoint(ctx)
+        if index:
+            press_into(ctx, window, ["enter"])
+            press_into(ctx, window, ["shift", "home"])
+            if not line:
+                press_into(ctx, window, ["delete"])  # an empty line: remove whatever the editor put there
+                continue
+        if line:
+            type_into(ctx, window, line)
+
+
+def _wait_for_title(ctx: ToolContext, window, word: str, seconds: float = 4.0):
+    """The same window once its title contains ``word`` (e.g. VS Code shows “Untitled-1 - …” for a new file),
+    or None if it never does."""
+    desktop = _desktop(ctx)
+    for _ in range(int(seconds / 0.25) + 1):
+        current = next((w for w in desktop.list_windows() if w.handle == window.handle), None)
+        if current is not None and word.lower() in current.title.lower():
+            return current
+        ctx.token.sleep(0.25)
+    return None
+
+
+def _settle_saved(ctx: ToolContext, target: Path, content: str) -> None:
+    """Give the app a few seconds to finish writing: the file is there and, for non-empty text, not empty."""
+    def written():
+        try:
+            return target.is_file() and (target.stat().st_size > 0 or not content.strip())
+        except OSError:
+            return False
+    _wait_for(ctx, written, steps=24)
+
+
+def _check_saved(target: Path, content: str) -> str | None:
+    """None when the saved file holds exactly ``content``, else a short description of the first difference."""
+    try:
+        saved = target.read_bytes().decode("utf-8-sig", errors="replace").replace("\r\n", "\n")
+    except OSError as exc:
+        return f"the file cannot be read after saving ({exc.strerror or exc}); the Save As may not have finished"
+    wanted = content.replace("\r\n", "\n")
+    if saved.rstrip("\n") == wanted.rstrip("\n"):
+        return None
+    at = next((i for i, (a, b) in enumerate(zip(saved, wanted)) if a != b), min(len(saved), len(wanted)))
+    return (f"the saved text differs from what was meant from character {at} (saved: “{saved[at:at + 40]}”, "
+            f"meant: “{wanted[at:at + 40]}”). The app may have changed something while it was typed.")
+
+
+def type_file_in_notepad(ctx: ToolContext, target: Path, content: str, replacing_ok: bool = False) -> None:
+    """Notepad from Start, a fresh tab, every character typed, saved through Save As, the tab closed."""
+    if not replacing_ok:
+        _replacing(ctx, target)
+    overwrite = target.exists()
+    make_folder_on_screen(ctx, target.parent)
+    from deskagent.tools.visible_open import start_app
+
+    from deskagent.tools.visible_open import activate, press_into, type_into
+
+    window = start_app(ctx, "notepad")  # the cursor clicks Start, “Notepad” typed, Enter
+    with _control(ctx):
+        window = activate(ctx, window)
+        human = _human(ctx, window.process)
+        human.settle(window.rect)
+        press_into(ctx, window, ["ctrl", "n"])  # a fresh tab, never someone's open note
+        human.settle(window.rect)
+        _checkpoint(ctx)
+        type_into(ctx, window, content)
+        _checkpoint(ctx)
+        type_into_save_box(ctx, window, target, ["ctrl", "shift", "s"], overwrite)
+    if not overwrite or (ctx.made_files and str(target.resolve()) in ctx.made_files):
+        _made(ctx, target)
+    _settle_saved(ctx, target, content)
+    problem = _check_saved(target, content)
+    if problem:
+        raise EnvironmentProblem(f"Saved {target}, but {problem}")
+    with _control(ctx):
+        if is_front(ctx, window):
+            _human(ctx, window.process).press(["ctrl", "w"])  # close the tab
+
+
+def type_file_in_vscode(ctx: ToolContext, target: Path, content: str, *, replacing_ok: bool = False,
+                        check=None, plain_text: bool = False) -> None:
+    """VS Code: a new file (Ctrl+N), every character typed, saved through Save As; the tab stays open.
+    ``check(saved_text)`` replaces the exact comparison when given (returns a problem or None)."""
+    from deskagent.tools.visible_code import ensure_project_open
+
+    if not replacing_ok:
+        _replacing(ctx, target)
+    if check is None:
+        ensure_project_open(ctx, target)  # VS Code with the typing-safe settings, before any code is typed
+    overwrite = target.exists()
+    if overwrite:
+        _retype_open_file_in_vscode(ctx, target, content, plain_text=plain_text)
+    else:
+        _type_new_file_in_vscode(ctx, target, content)
+    _settle_saved(ctx, target, content)
+    if check is not None:
+        try:
+            problem = check(target.read_bytes().decode("utf-8-sig", errors="replace"))
+        except OSError as exc:
+            problem = f"the file cannot be read after saving ({exc.strerror or exc})"
+    else:
+        problem = _check_saved(target, content)
+    if problem:
+        raise EnvironmentProblem(f"Saved {target}, but {problem}")
+
+
+def _retype_open_file_in_vscode(ctx: ToolContext, target: Path, content: str, plain_text: bool = False) -> None:
+    """An existing file: open it in VS Code (or switch to its tab), select everything, type the new text over it and
+    press Ctrl+S. Saving a new file over one that is already open in a tab fails in VS Code (task #56), so an existing
+    file is never replaced through Save As."""
+    from deskagent.tools.visible_code import VSCODE_PROCESSES
+    from deskagent.tools.visible_open import activate, open_in_app, press_into
+
+    open_one = next((w for w in _desktop(ctx).list_windows() if w.process.lower() in VSCODE_PROCESSES
+                     and target.name.lower() in w.title.lower()), None)
+    window = open_one if open_one is not None else open_in_app(ctx, "vs code", target)
+    with _control(ctx):
+        human = _human(ctx, window.process)
+        window = activate(ctx, window)
+        human.settle(window.rect)
+        press_into(ctx, window, ["ctrl", "1"])  # the keyboard into the editor, never the chat or a side panel
+        window = _wait_for_title(ctx, window, target.name)
+        if window is None:
+            raise EnvironmentProblem(f"{target.name} is not the file open in VS Code, so nothing was typed.")
+        _checkpoint(ctx)
+        if plain_text:
+            # A .json tab has JSON auto-closing and suggestions that change typed text ("editor.aBrackets", extra
+            # braces: tasks #56/#57/#59). Plain Text has neither: Ctrl+K M, "Plain Text", Enter.
+            from deskagent.tools.visible_open import type_into
+
+            press_into(ctx, window, ["ctrl", "k"])
+            press_into(ctx, window, ["m"])
+            type_into(ctx, window, "Plain Text")
+            press_into(ctx, window, ["enter"])
+            human.settle(window.rect)
+            press_into(ctx, window, ["ctrl", "1"])
+        press_into(ctx, window, ["ctrl", "home"])
+        press_into(ctx, window, ["ctrl", "shift", "end"])
+        press_into(ctx, window, ["delete"])
+        type_code_lines(ctx, window, content)
+        _checkpoint(ctx)
+        press_into(ctx, window, ["ctrl", "s"])
+        human.settle(window.rect)
+        if ctx.made_files and str(target.resolve()) in ctx.made_files:
+            _made(ctx, target)
+
+
+def _type_new_file_in_vscode(ctx: ToolContext, target: Path, content: str) -> None:
+    from deskagent.tools.visible_code import vscode_window
+    from deskagent.tools.visible_open import activate, press_into
+
+    overwrite = False
+    make_folder_on_screen(ctx, target.parent)
+    window = vscode_window(ctx)
+    with _control(ctx):
+        human = _human(ctx, window.process)
+        window = activate(ctx, window)
+        human.settle(window.rect)
+        # Put the keyboard in the editor first: if the chat or a side panel has it, Ctrl+N there starts a new
+        # chat instead of a new file, and the typing would go into that box.
+        press_into(ctx, window, ["ctrl", "1"])
+        press_into(ctx, window, ["ctrl", "n"])
+        human.settle(window.rect)
+        window = _wait_for_title(ctx, window, "untitled")
+        if window is None:
+            raise EnvironmentProblem("VS Code did not open a new file (its keyboard focus is somewhere else, e.g. "
+                                     "the chat panel), so nothing was typed. Close VS Code's chat panel and try "
+                                     "again.")
+        _checkpoint(ctx)
+        type_code_lines(ctx, window, content)
+        _checkpoint(ctx)
+        type_into_save_box(ctx, window, target, ["ctrl", "s"], overwrite)
+        _made(ctx, target)
+
+
+class WriteFileArgs(ToolArgs):
+    path: str = Field(description="File to create, e.g. C:/Projects/myshop/app/main.py or notes.txt")
+    content: str = Field(max_length=60_000, description="The complete text; it is typed key by key")
+    app: Literal["auto", "notepad", "vs code"] = Field(
+        "auto", description="auto (default): code files in VS Code, other text in Notepad; or name the app")
+
+
+class WriteFileOnScreen(Tool):
+    name = "desktop.write_file"
+    risk = "write"
+    description = ("Create (or, with approval, replace) a text or code file ON SCREEN: in Notepad or VS Code, "
+                   "every character typed, saved with Save As, then the saved file is checked. Missing folders are "
+                   "made in File Explorer first. Typing runs at 1-3 keys a second: keep files short and focused, "
+                   "and change existing files with desktop.edit_lines instead of retyping them.")
+    Args = WriteFileArgs
+
+    def run(self, args: WriteFileArgs, ctx: ToolContext) -> ToolResult:
+        target = writable_path(ctx, args.path)
+        if target.name.lower() == "settings.json" and target.parent.name.lower() == ".vscode":
+            raise EnvironmentProblem("DeskAgent writes .vscode/settings.json itself (desktop.open_project_in_vscode "
+                                     "does it). Don't write it; go on with the project's own files.")
+        app = args.app
+        if app == "auto":
+            open_vscode = any(w.process.lower() == "code.exe" for w in _desktop(ctx).list_windows())
+            app = "vs code" if target.suffix.lower() in CODE_SUFFIXES or open_vscode else "notepad"
+        check_time_to_type(ctx, args.content, "code.exe" if app == "vs code" else "notepad.exe", target.name,
+                           per_line_extra=3 if app == "vs code" else 0)
+        if app == "vs code":
+            type_file_in_vscode(ctx, target, args.content)
+        else:
+            type_file_in_notepad(ctx, target, args.content)
+        lines = len(args.content.replace("\r\n", "\n").splitlines())
+        return ToolResult(True, f"Typed and saved {target} in {app} on screen ({lines} lines).",
+                          {"output_path": str(target)})
+
+
+# ───────────── tables and Save As ─────────────
+
+class TypeTableArgs(ToolArgs):
+    window_title: str = Field(description="The app window, e.g. Excel or Word (title contains)")
+    rows: list[list[str]] = Field(min_length=1, max_length=200,
+                                  description='Rows of cells, e.g. [["City","Population"],["Nairobi","4397073"]]')
+
+
+class TypeTable(Tool):
+    name = "desktop.type_table"
+    risk = "write"
+    description = ("Type rows of cells into the selected cell of Excel (or a Word table) on screen: each cell "
+                   "typed, Tab between cells, Enter after each row. Click the first cell first.")
+    Args = TypeTableArgs
+
+    def run(self, args: TypeTableArgs, ctx: ToolContext) -> ToolResult:
+        window = find_window(ctx, args.window_title)
+        with _control(ctx):
+            from deskagent.tools.visible_open import activate, press_into, type_into
+
+            window = activate(ctx, window)
+            human = _human(ctx, window.process)
+            for row in args.rows:
+                for i, cell in enumerate(row):
+                    _checkpoint(ctx)
+                    if i:
+                        press_into(ctx, window, ["tab"])
+                    if cell:
+                        type_into(ctx, window, str(cell))
+                press_into(ctx, window, ["enter"])
+            human.settle(window.rect)
+        cells = sum(len(r) for r in args.rows)
+        return ToolResult(True, f"Typed {len(args.rows)} row(s), {cells} cell(s) into “{window.title}”.")
+
+
+class SaveAsArgs(ToolArgs):
+    window_title: str = Field(description="The app window (title contains), e.g. Excel, Word or Notepad")
+    path: str = Field(description="Where to save, e.g. Documents/DeskAgent/report.xlsx")
+
+
+class SaveAs(Tool):
+    name = "desktop.save_as"
+    risk = "write"
+    description = ("Save the open document on screen through the app's own Save As box (the path is typed in). "
+                   "Use .xlsx for Excel, .docx for Word, .pptx for PowerPoint, .txt/.py/... for Notepad.")
+    Args = SaveAsArgs
+
+    def run(self, args: SaveAsArgs, ctx: ToolContext) -> ToolResult:
+        target = writable_path(ctx, args.path)
+        window = find_window(ctx, args.window_title)
+        process = window.process.lower()
+        expected = {"excel.exe": {".xlsx", ".xlsm", ".csv"}, "winword.exe": {".docx", ".pdf"},
+                    "powerpnt.exe": {".pptx", ".pdf"}}.get(process)
+        if expected and target.suffix.lower() not in expected:
+            raise PermissionDenied(f"Save this {process} document as one of: {', '.join(sorted(expected))}.")
+        _replacing(ctx, target)
+        overwrite = target.exists()
+        make_folder_on_screen(ctx, target.parent)
+        keys = ["f12"] if process in ("excel.exe", "winword.exe", "powerpnt.exe") else ["ctrl", "shift", "s"]
+        with _control(ctx):
+            type_into_save_box(ctx, window, target, keys, overwrite)
+        return ToolResult(True, f"Saved {target} on screen.", {"output_path": str(target)})
+
+    def verify(self, args, result, ctx) -> bool:
+        return result.ok and Path(result.data["output_path"]).stat().st_size > 0
+
+
+VISIBLE_FILE_TOOLS = (MakeFolder, WriteFileOnScreen, TypeTable, SaveAs)
+
+
+def register_visible_file_tools(registry: ToolRegistry) -> ToolRegistry:
+    for tool_class in VISIBLE_FILE_TOOLS:
+        registry.register(tool_class())
+    return registry

@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "deskagent"
+version = "0.1.0"
+description = "Universal AI Desktop Automation Agent for Windows"
+requires-python = ">=3.11"
+readme = "README.md"
+
+[tool.setuptools.packages.find]
+include = ["deskagent*"]
+
+[tool.setuptools.package-data]
+"deskagent.database.migrations" = ["*.sql"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# no:faulthandler — on Windows it prints harmless COM notices (0x800706ba) as "fatal exceptions"
+addopts = "-ra -p no:faulthandler"
+filterwarnings = [
+    # Harmless notice from FastAPI's test client in newer Starlette versions.
+    "ignore:Using `httpx` with `starlette.testclient`",
+]
+markers = [
+    "windows: needs a real interactive Windows desktop session",
+    "desktop: moves the real mouse and keyboard; only runs with -m desktop (scripts\\run_tests.ps1 -Desktop)",
+    "real_pace: keeps the real Human-Speed timing in an engine test",
+]

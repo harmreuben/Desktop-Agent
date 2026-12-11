@@ -1,0 +1,18 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.env
+*.db
+*.db-wal
+*.db-shm
+logs/
+build/
+dist/
+*.egg-info/
+.test-data/
+
+# DeskAgent backups and installer kits hold personal data
+DeskAgent-backup-*.zip
+DeskAgent-installer-*.zip
+packaging/version_info.txt

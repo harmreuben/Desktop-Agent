@@ -1,0 +1,92 @@
+"""A diagnostics report you can send for help: one zip with what is needed to find a problem, and nothing secret.
+
+Included: version and system, preferences (secret-looking values removed), AI services (names and models only,
+never keys), today's AI usage, the last tasks with their steps and errors, and the end of the log file. Everything
+passes through the redactor as well.
+"""
+
+from __future__ import annotations
+
+import json
+import platform
+import sys
+import zipfile
+from datetime import datetime
+from pathlib import Path
+
+from deskagent import __version__
+from deskagent.bootstrap import AppContext
+
+SECRET_WORDS = ("key", "token", "secret", "password", "pin", "cookie", "auth")
+LOG_LINES = 400
+TASKS = 20
+
+
+def _clean_prefs(prefs: dict) -> dict:
+    out = {}
+    for key, value in prefs.items():
+        if any(word in key.lower() for word in SECRET_WORDS):
+            out[key] = "[removed]"
+        elif key == "ai.usage" and isinstance(value, dict):
+            out[key] = {day: value[day] for day in sorted(value)[-2:]}
+        else:
+            out[key] = value
+    return out
+
+
+def _tasks(ctx: AppContext) -> list[dict]:
+    rows = []
+    for task in ctx.tasks.list_tasks(limit=TASKS):
+        steps = [{"step": s["description"], "tool": s.get("tool_name") or s.get("tool"), "status": s["status"],
+                  "observation": (s.get("observation") or "")[:400]} for s in ctx.tasks.steps(task.id)]
+        rows.append({"id": task.id, "status": task.status.value, "on_screen": task.on_screen,
+                     "instruction": task.instruction[:400], "result": (task.result_summary or "")[:600],
+                     "error": (task.error_message or "")[:600], "created": task.created_at,
+                     "finished": task.finished_at, "steps": steps[:60]})
+    return rows
+
+
+def _log_tail(ctx: AppContext) -> str:
+    folder = Path(ctx.settings.log_dir)
+    logs = sorted(folder.glob("*.log"), key=lambda p: p.stat().st_mtime) if folder.is_dir() else []
+    if not logs:
+        return "(no log file)"
+    lines = logs[-1].read_text(encoding="utf-8", errors="replace").splitlines()[-LOG_LINES:]
+    return "\n".join(lines)
+
+
+def build_report(ctx: AppContext, engine=None) -> Path:
+    """Write the report zip into the data folder and return its path."""
+    from deskagent.ai.factory import backup_providers, usage_lines
+    from deskagent.database.providers_repository import ProviderRepository
+
+    redact = ctx.redactor.redact
+    default = ProviderRepository(ctx.db).default()
+    summary = {
+        "deskagent": __version__,
+        "made_at": datetime.now().isoformat(timespec="seconds"),
+        "system": f"{platform.system()} {platform.release()} ({platform.version()})",
+        "python": sys.version.split()[0],
+        "frozen": bool(getattr(sys, "frozen", False)),
+        "ai": {"default": f"{default.name} · {default.default_model}" if default else None,
+               "backups": [f"{p.name} · {p.default_model}" for p in backup_providers(ctx)],
+               "usage_today": usage_lines(ctx)},
+        "engine": {"current_task": getattr(engine, "current_task", None),
+                   "current_step": getattr(engine, "current_step", None),
+                   "paused": bool(getattr(engine, "paused", False)),
+                   "pause_reason": getattr(engine, "pause_reason", None),
+                   "emergency_stopped": bool(getattr(engine, "emergency_stopped", False))} if engine else None,
+    }
+    folder = Path(ctx.settings.resolved_data_dir) / "diagnostics"
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"deskagent-diagnostics-{datetime.now():%Y%m%d-%H%M%S}.zip"
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("summary.json", redact(json.dumps(summary, indent=2, default=str)))
+        zf.writestr("preferences.json", redact(json.dumps(_clean_prefs(ctx.preferences.all()), indent=2,
+                                                         default=str)))
+        zf.writestr("tasks.json", redact(json.dumps(_tasks(ctx), indent=2, default=str)))
+        zf.writestr("log-tail.txt", redact(_log_tail(ctx)))
+        zf.writestr("README.txt", "DeskAgent diagnostics. API keys, tokens, passwords and PINs are never "
+                                  "included; values that look secret are removed.\n")
+    ctx.audit.record("diagnostics.created", actor="user", source="desktop", details={"file": path.name})
+    return path
