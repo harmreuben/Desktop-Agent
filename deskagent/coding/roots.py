@@ -47,8 +47,13 @@ def _inside(path: Path, parent: Path) -> bool:
 class CodeRoots:
     """Reads and changes the list of approved project folders (stored as a preference)."""
 
-    def __init__(self, preferences, workspace: Path, data_dir: Path, home: Path | None = None) -> None:
+    def __init__(self, preferences, workspace: Path, data_dir: Path, home: Path | None = None,
+                 anywhere: bool | None = None) -> None:
         self._prefs = preferences
+        if anywhere is None:  # 3.0: a project may be any normal folder on the PC (files.reach = machine)
+            reach = preferences.get("files.reach", "machine") if preferences is not None else "home"
+            anywhere = reach == "machine"
+        self.anywhere = anywhere
         self.workspace = workspace.resolve()
         self.default_root = (workspace / "projects").resolve()
         self.data_dir = data_dir.resolve()
@@ -135,6 +140,8 @@ class CodeRoots:
                     raise PermissionDenied(f"There is no project folder at {candidate} (looked in: {looked}). "
                                            "Use code.list_projects or code.create_project.")
                 return candidate
+        if self.anywhere and candidate.is_dir() and self.problem_with(candidate) is None:
+            return candidate  # any normal folder on the PC (not a drive, your home folder, system or app data)
         listed = "; ".join(str(r) for r in places)
         raise PermissionDenied(f"{candidate} is not inside a project folder DeskAgent may use ({listed}). "
                                "Add the folder under Settings → Coding folders.")

@@ -1,10 +1,11 @@
 """Apps and buttons the desktop tools refuse to touch.
 
 Terminals, system settings and password managers are never driven by mouse and
-keyboard: a single wrong keystroke there can do real damage, and the coding
-engine (Phase 7) gets its own safe terminal runner. Buttons and keys that
-delete, send, pay or submit need your approval, which arrives in a later phase,
-so until then they are refused.
+keyboard: a single wrong keystroke there can do real damage, and commands run
+in DeskAgent's own terminal window instead. Buttons that delete, send, pay or
+submit ask for your approval first; the Delete key and a few other combinations
+are never pressed (files are deleted with desktop.delete_files, which moves
+them to the Recycle Bin after you approve).
 """
 
 from __future__ import annotations
@@ -71,7 +72,22 @@ def normalise_keys(keys: str) -> list[str]:
     parts = [aliases.get(p.strip().lower(), p.strip().lower()) for p in keys.split("+") if p.strip()]
     if not parts or len(parts) > 4:
         raise ValueError("Give keys like ctrl+s, enter or alt+tab.")
-    if "+".join(parts) in BLOCKED_KEYS:
-        raise PermissionDenied(f"The key combination {'+'.join(parts)} can delete or close things and "
-                               "needs your approval, which arrives in a later phase.")
+    combo = "+".join(parts)
+    if combo in BLOCKED_KEYS:
+        raise PermissionDenied(f"The key combination {combo} is never pressed by DeskAgent. {_KEY_INSTEAD.get(combo,
+                               'Use the app’s own buttons or a DeskAgent tool instead.')}")
     return parts
+
+
+_TERMINAL_KEYS = "It opens VS Code’s own terminal: run commands with code.run or code.run_tests instead (they open " \
+                 "DeskAgent’s terminal window and type the command there)."
+_KEY_INSTEAD = {
+    "delete": "To delete files use desktop.delete_files (Recycle Bin, with your approval).",
+    "del": "To delete files use desktop.delete_files (Recycle Bin, with your approval).",
+    "shift+delete": "Files are only ever moved to the Recycle Bin, with desktop.delete_files.",
+    "shift+del": "Files are only ever moved to the Recycle Bin, with desktop.delete_files.",
+    "alt+f4": "To close a window use desktop.close_window.",
+    "ctrl+`": _TERMINAL_KEYS, "ctrl+shift+`": _TERMINAL_KEYS, "ctrl+'": _TERMINAL_KEYS,
+    "ctrl+shift+c": "It opens a terminal: run commands with code.run instead.",
+    "win+r": "To open an app use desktop.open_app (any app, by name).",
+}

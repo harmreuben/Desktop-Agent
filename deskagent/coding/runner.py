@@ -119,6 +119,21 @@ def _inside_project(project: Path, arg: str) -> None:
             raise PermissionDenied(f"'{arg}' points outside the project folder.")
 
 
+def project_module(project: Path, name: str) -> bool:
+    """True for a module or package that is part of the project itself (python -m shamba runs shamba/__main__.py):
+    it is the project's own code, like python app.py. Task #10 was refused "python -m shamba"."""
+    import re
+
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*", name or ""):
+        return False
+    base = project.joinpath(*name.split("."))
+    try:
+        inside = base.resolve().is_relative_to(project.resolve())
+    except OSError:
+        return False
+    return inside and ((base / "__main__.py").is_file() or base.with_suffix(".py").is_file())
+
+
 def check_command(argv: list[str], project: Path, approved: bool = False) -> list[str]:
     """Checks a command and returns the exact argv that will run (programs resolved)."""
     if not argv or not all(isinstance(a, str) and a for a in argv):
@@ -134,6 +149,8 @@ def check_command(argv: list[str], project: Path, approved: bool = False) -> lis
     if program in ("python", "python3", "py"):
         _no_inline_code(args, ("-c",), "python")
         if args[:1] == ["-m"]:
+            if len(args) >= 2 and project_module(project, args[1]):
+                return [str(py or base_python()), *args]  # the project's own package, e.g. python -m shamba
             if len(args) < 2 or args[1] not in PYTHON_MODULES:
                 raise PermissionDenied(f"python -m {args[1] if len(args) > 1 else ''} is not on the allowed list "
                                        f"({', '.join(sorted(PYTHON_MODULES))}).")
@@ -298,10 +315,22 @@ def commands_visible() -> bool:
     return _VISIBLE.get()
 
 
+def console_python(executable: str | None = None) -> str:
+    """The Python that can show a terminal. DeskAgent started from source runs under pythonw.exe (no console), and a
+    terminal started with pythonw.exe never appears: every command on the second PC failed with "The terminal
+    window did not open" (tasks #7 to #10, 11-12 Dec). Its python.exe, in the same folder, is used instead."""
+    exe = Path(executable or sys.executable)
+    if exe.name.lower() == "pythonw.exe":
+        console = exe.with_name("python.exe")
+        if console.exists():
+            return str(console)
+    return str(exe)
+
+
 def show_run_prefix() -> list[str]:
     if getattr(sys, "frozen", False):
         return [str(Path(sys.executable).with_name("deskagent-cli.exe")), "show-run"]
-    return [sys.executable, "-m", "deskagent", "show-run"]
+    return [console_python(), "-m", "deskagent", "show-run"]
 
 
 def visible_flags() -> dict:

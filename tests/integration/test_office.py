@@ -276,8 +276,11 @@ def test_open_file_shows_document(tmp_path, home):
     result = tool.run(tool.parse_args({"path": "Documents/sales.xlsx"}), ctx)
     assert result.ok and tool.verify(tool.parse_args({"path": "Documents/sales.xlsx"}), result, ctx)
     (home / "Documents" / "run.bat").write_text("x")
-    with pytest.raises(PermissionDenied, match="never programs"):
+    with pytest.raises(PermissionDenied, match="would run a program"):
         tool.run(tool.parse_args({"path": "Documents/run.bat"}), ctx)
+    (home / "Documents" / "clip.mp4").write_bytes(b"\0")  # 3.0: any file that does not run something opens
+    fake.launchable[str((home / "Documents" / "clip.mp4").resolve())] = ("clip.mp4 - Media Player", "player.exe")
+    assert tool.run(tool.parse_args({"path": "Documents/clip.mp4"}), ctx).ok
 
 
 def test_inspect_counts_charts_that_are_in_the_saved_file(tmp_path):

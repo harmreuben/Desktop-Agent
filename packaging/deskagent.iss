@@ -3,7 +3,7 @@
 ; Windows, and an uninstaller that keeps your data (tasks, settings, files) unless you delete it yourself.
 
 #ifndef AppVersion
-  #define AppVersion "1.8.6"
+  #define AppVersion "5.0.0"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\dist\DeskAgent"
@@ -53,8 +53,15 @@ Name: "{userstartup}\DeskAgent"; Filename: "{app}\DeskAgent.exe"; WorkingDir: "{
 [Run]
 Filename: "{app}\deskagent-cli.exe"; Parameters: "init"; Flags: runhidden waituntilterminated; StatusMsg: "Preparing DeskAgent's database..."
 Filename: "{app}\DeskAgent.exe"; Description: "Open DeskAgent now"; Flags: nowait postinstall skipifsilent
+; DeskAgent's own self-update runs this installer silently with /RELAUNCH: start the new version straight after
+Filename: "{app}\DeskAgent.exe"; Flags: nowait; Check: Relaunching
 
 [Code]
+function Relaunching: Boolean;
+begin
+  Result := WizardSilent and (Pos('/RELAUNCH', UpperCase(GetCmdTail)) > 0);
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usPostUninstall then

@@ -939,7 +939,9 @@ class GeneralTab(QWidget):
         setup.body.addWidget(wizard_btn)
         root.addWidget(setup)
 
-        update = Card("Update")
+        root.addWidget(self._github_updates(ctx))
+
+        update = Card("Update from a zip (by hand)")
         update.body.addWidget(hint("Download the new ai-desktop-agent-v….zip into your Downloads folder, then click "
                                    "below. A window shows each step: it unzips the update, builds the installer and "
                                    "opens it. DeskAgent closes while it updates."))
@@ -958,6 +960,121 @@ class GeneralTab(QWidget):
         update.body.addWidget(self.update_status)
         root.addWidget(update)
         root.addStretch()
+
+    def _github_updates(self, ctx) -> QWidget:
+        from deskagent.maintenance import updater as upd
+
+        card = Card("Updates from GitHub")
+        card.body.addWidget(hint("DeskAgent checks the newest release of this GitHub repository every few hours and, "
+                                 "when one is newer, downloads it, checks its SHA-256 and installs it as soon as no "
+                                 "task is running, then restarts. Every PC with DeskAgent does the same. A private "
+                                 "repository needs a read-only access token (it is kept in Windows Credential "
+                                 "Manager). Whoever can publish releases there can change DeskAgent on your PCs: "
+                                 "protect that GitHub account with two-factor sign-in."))
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Repository"))
+        self.update_repo = QLineEdit(str(ctx.preferences.get(upd.REPO_KEY, upd.DEFAULT_REPO) or upd.DEFAULT_REPO))
+        self.update_repo.setPlaceholderText("owner/name")
+        self.update_repo.editingFinished.connect(self._save_repo)
+        row.addWidget(self.update_repo, 1)
+        card.body.addLayout(row)
+        self.update_check = QCheckBox("Check for new versions by itself")
+        self.update_check.setChecked(bool(ctx.preferences.get(upd.CHECK_KEY, True)))
+        self.update_check.toggled.connect(lambda on: ctx.preferences.set(upd.CHECK_KEY, on, ACTOR))
+        self.update_auto = QCheckBox("Install them by itself when no task is running")
+        self.update_auto.setChecked(bool(ctx.preferences.get(upd.AUTO_KEY, True)))
+        self.update_auto.toggled.connect(lambda on: ctx.preferences.set(upd.AUTO_KEY, on, ACTOR))
+        card.body.addWidget(self.update_check)
+        card.body.addWidget(self.update_auto)
+        drow = QHBoxLayout()
+        drow.addWidget(QLabel("Wait this many hours after a release comes out (e.g. 24 on your second PC, so a bad "
+                              "release reaches one PC first)"))
+        self.update_delay = QSpinBox()
+        self.update_delay.setRange(0, 168)
+        self.update_delay.setValue(int(ctx.preferences.get(upd.DELAY_KEY, 0) or 0))
+        self.update_delay.valueChanged.connect(lambda v: ctx.preferences.set(upd.DELAY_KEY, v, ACTOR))
+        drow.addWidget(self.update_delay)
+        drow.addStretch()
+        card.body.addLayout(drow)
+        trow = QHBoxLayout()
+        trow.addWidget(QLabel("Access token (private repository only)"))
+        self.update_token = QLineEdit()
+        self.update_token.setEchoMode(QLineEdit.EchoMode.Password)
+        self.update_token.setPlaceholderText("saved" if ctx.secrets is not None and ctx.secrets.has(upd.TOKEN_SECRET)
+                                             else "not needed for a public repository")
+        trow.addWidget(self.update_token, 1)
+        save_token = QPushButton("Save token")
+        save_token.clicked.connect(self._save_update_token)
+        trow.addWidget(save_token)
+        card.body.addLayout(trow)
+        buttons = QHBoxLayout()
+        self.update_check_btn = QPushButton("Check now")
+        self.update_check_btn.clicked.connect(lambda: self._run_updater("check"))
+        self.update_install_btn = QPushButton("Install now")
+        self.update_install_btn.setObjectName("primary")
+        self.update_install_btn.clicked.connect(lambda: self._run_updater("install"))
+        buttons.addWidget(self.update_check_btn)
+        buttons.addWidget(self.update_install_btn)
+        buttons.addStretch()
+        card.body.addLayout(buttons)
+        self.github_status = StatusLabel()
+        card.body.addWidget(self.github_status)
+
+        class _Relay(QObject):
+            done = Signal(str, str)
+
+        self._update_relay = _Relay()
+        self._update_relay.done.connect(lambda text, kind: self.github_status.set_status(text, kind))
+        return card
+
+    def _save_repo(self) -> None:
+        from deskagent.maintenance import updater as upd
+
+        repo = self.update_repo.text().strip()
+        if not upd.valid_repo(repo):
+            self.github_status.set_status("Write the repository as owner/name, e.g. harmreuben/Desktop-Agent.", "danger")
+            return
+        self.ctx.preferences.set(upd.REPO_KEY, repo, ACTOR)
+        self.github_status.set_status(f"Updates come from {repo}.", "success")
+
+    def _save_update_token(self) -> None:
+        from deskagent.maintenance import updater as upd
+
+        value = self.update_token.text().strip()
+        self.update_token.clear()
+        if self.ctx.secrets is None:
+            self.github_status.set_status("No secure key store on this PC.", "danger")
+            return
+        if not value:
+            self.ctx.secrets.delete(upd.TOKEN_SECRET)
+            self.update_token.setPlaceholderText("not needed for a public repository")
+            self.github_status.set_status("Token removed.", "success")
+            return
+        self.ctx.secrets.set(upd.TOKEN_SECRET, value)
+        self.ctx.audit.record("secret.set", actor=ACTOR, source="desktop", details={"name": upd.TOKEN_SECRET})
+        self.update_token.setPlaceholderText("saved")
+        self.github_status.set_status("Token saved in Windows Credential Manager.", "success")
+
+    def _run_updater(self, action: str) -> None:
+        from deskagent.maintenance import updater as upd
+
+        current = upd.CURRENT
+        if current is None:
+            self.github_status.set_status("Updates run while the DeskAgent app is open.", "danger")
+            return
+        self.github_status.set_status("Asking GitHub…", "")
+
+        def work() -> None:
+            if action == "check":
+                status = current.check()
+                kind = "danger" if status.error else "success"
+                self._update_relay.done.emit(status.describe(), kind)
+            else:
+                text = current.install()
+                kind = "danger" if text.startswith("The update was not") else "success"
+                self._update_relay.done.emit(text, kind)
+
+        threading.Thread(target=work, name="deskagent-update-ui", daemon=True).start()
 
     def update_command(self) -> list[str] | None:
         """The visible PowerShell window that runs scripts\\update.ps1, or None if the script is not found."""

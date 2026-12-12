@@ -1154,8 +1154,8 @@ def test_a_failed_task_also_closes_what_it_opened(ctx, home):  # noqa: F811
                              ("Read a missing file", "files.read_text", {"path": "Documents/missing.txt"}))] * 6)
     engine, fake = screen_engine(ctx, home, llm)
     done = engine.run_task(ctx.tasks.create_task("open excel", "desktop", on_screen=True).id)
-    assert done.status == TaskStatus.FAILED
-    assert not any("Excel" in w["title"] for w in fake.windows.values())   # nothing is left open behind a failure
+    assert done.status == TaskStatus.COMPLETED and "Not solved:" in done.result_summary
+    assert not any("Excel" in w["title"] for w in fake.windows.values())   # nothing is left open behind a problem
 
 
 class ExcelWindows(TypingWindows):

@@ -45,6 +45,12 @@ VSCODE_SETTINGS = {
     "files.eol": "\n",
     "python.analysis.autoIndent": False,          # Pylance indents after a colon on Enter, whatever autoIndent says
     "workbench.editor.languageDetection": False,  # a new file stays plain text while it is typed
+    # Settings for one language beat the general ones above, even from your own user settings or an extension
+    # (the Python extension turns formatOnType on for Python; Prettier formats Markdown on save). On the second PC
+    # that changed typed files: README.md got blank lines added, store.py lost indentation (task #7). One block
+    # covers every language DeskAgent types.
+    "[python][markdown][json][jsonc][javascript][typescript][javascriptreact][typescriptreact][html][css]": {
+        "editor.formatOnSave": False, "editor.formatOnType": False, "editor.autoIndent": "none"},
     # No AI help inside VS Code: DeskAgent writes every character itself.
     "chat.disableAIFeatures": True,
     "github.copilot.enable": {"*": False},
@@ -279,7 +285,21 @@ class EditLines(Tool):
                                 f"({len(new_lines)} new line(s)) and saved it.", {"output_path": str(target)})
 
 
-EXCEL_ACTIONS = ("select", "bold", "autofit_columns", "thousands_format", "chart", "formula", "fill_down")
+EXCEL_ACTIONS = ("select", "bold", "autofit_columns", "thousands_format", "chart", "formula", "fill_down",
+                 # 3.2: more of Excel, still with its own keys and ribbon key tips (English Excel)
+                 "freeze_top_row", "filter", "sort_ascending", "sort_descending", "currency_format",
+                 "percent_format", "date_format", "format_as_table", "borders", "wrap_text", "center", "autosum",
+                 "new_sheet", "rename_sheet")
+# action -> ("keys", [...]) pressed together, or ("tips", "letters") typed after Alt (the ribbon's key tips)
+EXCEL_KEYS = {
+    "bold": ("keys", ["ctrl", "b"]), "thousands_format": ("keys", ["ctrl", "shift", "1"]),
+    "chart": ("keys", ["alt", "f1"]), "fill_down": ("keys", ["ctrl", "d"]), "autofit_columns": ("tips", "hoi"),
+    "freeze_top_row": ("tips", "wfr"), "filter": ("keys", ["ctrl", "shift", "l"]), "sort_ascending": ("tips", "asa"),
+    "sort_descending": ("tips", "asd"), "currency_format": ("keys", ["ctrl", "shift", "4"]),
+    "percent_format": ("keys", ["ctrl", "shift", "5"]), "date_format": ("keys", ["ctrl", "shift", "3"]),
+    "borders": ("keys", ["ctrl", "shift", "7"]), "wrap_text": ("tips", "hw"), "center": ("tips", "hac"),
+    "autosum": ("keys", ["alt", "="]), "new_sheet": ("keys", ["shift", "f11"]),
+}
 
 
 class ExcelActionArgs(ToolArgs):
@@ -287,8 +307,13 @@ class ExcelActionArgs(ToolArgs):
     cells: str = Field(pattern=r"^[A-Za-z]{1,3}[0-9]{1,7}(:[A-Za-z]{1,3}[0-9]{1,7})?$",
                        description="A cell or range, e.g. A1 or A1:B6")
     action: Literal[EXCEL_ACTIONS] = Field(description="select | bold | autofit_columns | thousands_format | "
-                                                       "chart (from the selected data) | formula | fill_down")
+                                                       "chart (from the selected data) | formula | fill_down | "
+                                                       "freeze_top_row | filter | sort_ascending | sort_descending | "
+                                                       "currency_format | percent_format | date_format | "
+                                                       "format_as_table | borders | wrap_text | center | autosum | "
+                                                       "new_sheet | rename_sheet (give the name in text)")
     formula: str = Field("", max_length=500, description="For action formula: what to type, e.g. =SUM(B2:B6)")
+    text: str = Field("", max_length=31, description="For rename_sheet: the sheet's new name")
 
 
 class ExcelAction(Tool):
@@ -315,20 +340,28 @@ class ExcelAction(Tool):
             human.press(["enter"])
             human.settle(window.rect)
             window = activate(ctx, window)
-            if args.action == "bold":
-                press_into(ctx, window, ["ctrl", "b"])
-            elif args.action == "autofit_columns":
-                press_into(ctx, window, ["alt"])
-                human.type("hoi")  # Home → Format → AutoFit Column Width
-            elif args.action == "thousands_format":
-                press_into(ctx, window, ["ctrl", "shift", "1"])
-            elif args.action == "chart":
-                press_into(ctx, window, ["alt", "f1"])
-            elif args.action == "formula":
+            if args.action == "formula":
                 type_into(ctx, window, args.formula)
                 press_into(ctx, window, ["enter"])
-            elif args.action == "fill_down":
-                press_into(ctx, window, ["ctrl", "d"])
+            elif args.action == "format_as_table":
+                press_into(ctx, window, ["ctrl", "t"])  # Create Table (the range is already selected)
+                human.settle(window.rect)
+                human.press(["enter"])
+            elif args.action == "rename_sheet":
+                if not args.text.strip() or any(c in args.text for c in '\\/?*[]:'):
+                    raise EnvironmentProblem("Give the sheet a name without \\ / ? * [ ] : (up to 31 characters).")
+                press_into(ctx, window, ["alt"])
+                human.type("hor")  # Home → Format → Rename Sheet
+                human.settle(window.rect)
+                human.type(args.text.strip())
+                human.press(["enter"])
+            elif args.action in EXCEL_KEYS:
+                how, what = EXCEL_KEYS[args.action]
+                if how == "keys":
+                    press_into(ctx, window, list(what))
+                else:  # the ribbon's key tips: Alt, then the letters shown on the ribbon
+                    press_into(ctx, window, ["alt"])
+                    human.type(what)
             human.settle(window.rect)
         return ToolResult(True, f"Excel: {args.action.replace('_', ' ')} on {args.cells.upper()}"
                                 f"{' (' + args.formula + ')' if args.formula else ''}.")

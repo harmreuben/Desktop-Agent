@@ -63,6 +63,10 @@ Send any message to give the agent a task, e.g. “Analyse sales.xlsx in my Docu
 /ai – your AI services; /ai default NAME, /ai backup NAME, /ai nobackup NAME, /ai test [NAME], /ai tokens N
 /failshots on|off – a picture of the screen when a task fails (on by default)
 /diagnostics – a report to send for help (no keys or passwords inside)
+/schedule – scheduled jobs (off until /schedule on); /schedule add every monday 08:00 <task>; /schedule remove 2
+/pcname pc2 – name this PC; /pcs – which PCs are there and what they are doing
+/usehere – (in a group with both PCs' bots) let this PC work there; then start tasks with /pc1 … or /pc2 …
+/update – check GitHub for a newer DeskAgent; /update now installs it (when no task is running); /update delay 24 – this PC waits 24 hours after a release
 /stop – EMERGENCY STOP: the agent lets go of mouse and keyboard and cancels its tasks
 /resume_control <PIN> – take back control after an emergency stop (needs your approval PIN)
 /speed [slow|normal|human_like|fast] – show or change the pace
@@ -90,6 +94,8 @@ class Incoming:
     message_id: int | None
     date: int
     document: dict | None = None
+    chat_type: str = "private"      # private | group | supergroup (4.1: both PCs in one group)
+    reply_to_bot: int | None = None  # the bot whose message this replies to, if any
 
 
 def parse_message(update: dict) -> Incoming | None:
@@ -97,7 +103,7 @@ def parse_message(update: dict) -> Incoming | None:
     if not isinstance(msg, dict) or "from" not in msg or "chat" not in msg:
         return None
     sender, chat = msg["from"], msg["chat"]
-    if chat.get("type") != "private" or sender.get("is_bot"):
+    if chat.get("type") not in ("private", "group", "supergroup") or sender.get("is_bot"):
         return Incoming(chat.get("id", 0), sender.get("id", 0), sender.get("username"), "", "", "other",
                         msg.get("message_id"), msg.get("date", 0))
     name = " ".join(x for x in (sender.get("first_name"), sender.get("last_name")) if x) or "there"
@@ -112,14 +118,21 @@ def parse_message(update: dict) -> Incoming | None:
                     "file_size": biggest.get("file_size", 0)}
     elif "voice" in msg or "audio" in msg or "video_note" in msg:
         kind = "voice"
+        sound = msg.get("voice") or msg.get("audio") or msg.get("video_note") or {}
+        document = {"file_id": sound.get("file_id"), "file_name": f"voice-{msg.get('message_id', 0)}.ogg",
+                    "file_size": sound.get("file_size", 0), "duration": sound.get("duration", 0),
+                    "mime_type": sound.get("mime_type") or ("video/mp4" if "video_note" in msg else "audio/ogg")}
     elif text.startswith("/"):
         kind = "command"
     elif text:
         kind = "text"
     else:
         kind = "other"
+    replied = msg.get("reply_to_message") or {}
+    replied_from = replied.get("from") or {}
     return Incoming(chat["id"], sender["id"], sender.get("username"), name, text, kind,
-                    msg.get("message_id"), msg.get("date", 0), document)
+                    msg.get("message_id"), msg.get("date", 0), document, chat.get("type", "private"),
+                    replied_from.get("id") if replied_from.get("is_bot") else None)
 
 
 def safe_name(name: str) -> str:
@@ -150,6 +163,7 @@ class TelegramBot:
         self.users = TelegramUserRepository(ctx.db)
         self.status = "stopped"
         self.bot_name: str | None = None
+        self.bot_id: int | None = None
         self.inbox = ctx.settings.resolved_workspace_dir / "Telegram inbox"
         self._offset: int | None = None
         self._stop = threading.Event()
@@ -168,6 +182,7 @@ class TelegramBot:
     def check(self) -> dict:
         me = self.api.get_me()
         self.bot_name = me.get("username")
+        self.bot_id = me.get("id")
         return me
 
     def start(self) -> None:
@@ -180,8 +195,19 @@ class TelegramBot:
         self._sender = threading.Thread(target=self._send_loop, name="deskagent-telegram-send", daemon=True)
         self._thread.start()
         self._sender.start()
+        self._clock = threading.Thread(target=self._schedule_loop, name="deskagent-schedules", daemon=True)
+        self._clock.start()  # does nothing while schedules are off (the default)
         self.ctx.audit.record("telegram.started", actor="system", source="telegram")
         self.notify_interrupted()
+
+    def notify_approvers(self, text: str) -> None:
+        """A message for every account that can approve and has used the bot (updates, restarts)."""
+        for user in self.users.list():
+            if user.is_authorised and user.can_approve and user.last_seen_at:
+                try:
+                    self.api.send_message(user.telegram_user_id, self.ctx.redactor.redact(text))
+                except AgentError as exc:
+                    log.warning("Could not send a notice: %s", exc)
 
     def notify_interrupted(self) -> None:
         """After DeskAgent restarts, tell approvers about tasks it was in the middle of, and let them choose."""
@@ -269,6 +295,8 @@ class TelegramBot:
         for attempt in range(3):
             try:
                 if kind == "text":
+                    if chat_id < 0:  # a group: say which PC is talking
+                        payload = f"[{self.pc_name}] {payload}"
                     self.api.send_message(chat_id, redact(payload))
                     logged, mtype = payload, "text"
                 else:
@@ -294,7 +322,11 @@ class TelegramBot:
         if incoming is None:
             return
         if not incoming.name:
-            return  # group chats, channels and other bots are ignored silently
+            return  # channels and other bots are ignored silently
+        if incoming.chat_type != "private":
+            incoming = self._for_this_pc(incoming)
+            if incoming is None:
+                return  # a group message for another PC, or a group this PC was not asked to use
         if incoming.date and incoming.date < self._started_at - STALE_SECONDS:
             return  # old messages waiting from while DeskAgent was closed
         user = self.users.by_telegram_id(incoming.user_id)
@@ -320,9 +352,193 @@ class TelegramBot:
             self.send(incoming.chat_id, "Something went wrong handling that. It is in DeskAgent's log.",
                       incoming.user_id)
 
-    def _refuse(self, incoming: Incoming) -> None:
-        if not incoming.name:
+    # ───────────── 4.1: both PCs in one group chat ─────────────
+    PC_KEY, GROUPS_KEY = "telegram.pc_name", "telegram.groups"
+
+    @property
+    def pc_name(self) -> str:
+        import platform
+
+        default = re.sub(r"[^a-z0-9]", "", platform.node().lower())[:12] or "pc"
+        return str(self.ctx.preferences.get(self.PC_KEY, default) or default)
+
+    def _for_this_pc(self, m: Incoming) -> Incoming | None:
+        """In a group, a PC acts only on what is meant for it: "/pc2 …" (its name), "pc2: …", a reply to one of its
+        own messages, /cmd@its_bot, or "/all …"; /pcs is answered by every PC. Everything else is left to the other
+        PC. A group is used only after an approver sends /usehere in it."""
+        text = m.text.strip()
+        name = self.pc_name.lower()
+        first, _, rest = text.partition(" ")
+        head = first.lower().split("@")[0]
+        mentioned = "@" in first and self.bot_name and first.lower().endswith("@" + self.bot_name.lower())
+        if head in (f"/{name}", f"{name}:", "/all", "all:"):
+            text = rest.strip()
+        elif mentioned:
+            text = first.split("@")[0] + (" " + rest if rest else "")
+        elif head in ("/pcs", "/usehere"):  # for every PC in the group
+            text = head
+        elif not (m.reply_to_bot and self.bot_id and m.reply_to_bot == self.bot_id):
+            return None
+        allowed = [int(g) for g in (self.ctx.preferences.get(self.GROUPS_KEY, []) or [])]
+        if m.chat_id not in allowed and text.split(" ")[0].lower() not in ("/usehere", "/pcs"):
+            return None
+        kind = m.kind if m.kind in ("document", "photo", "voice") else ("command" if text.startswith("/") else
+                                                                         "text" if text else "other")
+        return Incoming(m.chat_id, m.user_id, m.username, m.name, text, kind, m.message_id, m.date, m.document,
+                        m.chat_type, m.reply_to_bot)
+
+    def _use_here(self, m: Incoming, user, actor: str) -> None:
+        if m.chat_type == "private":
+            self.send(m.chat_id, "Send /usehere inside the Telegram group where both PCs' bots are members.",
+                      m.user_id)
             return
+        if not user.can_approve:
+            raise PermissionDenied("Only accounts that can approve actions may let DeskAgent use a group.")
+        groups = [int(g) for g in (self.ctx.preferences.get(self.GROUPS_KEY, []) or [])]
+        if m.chat_id not in groups:
+            self.ctx.preferences.set(self.GROUPS_KEY, groups + [m.chat_id], actor)
+        self.ctx.audit.record("telegram.group_added", actor=actor, source="telegram", details={"chat": m.chat_id})
+        self.send(m.chat_id, f"This PC ({self.pc_name}) now works in this group. Start a task with /{self.pc_name} "
+                             "… (or reply to my messages). Only authorised accounts can give tasks, but everyone in "
+                             "this group sees the replies, screenshots and files. Approvals still come to your "
+                             "private chat with each bot.", m.user_id)
+
+    def _set_pc_name(self, m: Incoming, rest: str, actor: str) -> None:
+        name = re.sub(r"[^a-z0-9]", "", rest.strip().lower())[:12]
+        if not name:
+            self.send(m.chat_id, f"This PC is called {self.pc_name}. Change it with /pcname pc2 (letters and digits).",
+                      m.user_id)
+            return
+        self.ctx.preferences.set(self.PC_KEY, name, actor)
+        self.send(m.chat_id, f"This PC is now called {name}: in the group, start its tasks with /{name} …", m.user_id)
+
+    def _pcs(self, m: Incoming) -> None:
+        engine = self.engine
+        busy = getattr(engine, "current_task", None) if engine is not None else None
+        state = f"working on task #{busy}" if busy else "free"
+        if engine is not None and getattr(engine, "paused", False):
+            state = "paused"
+        from deskagent import __version__
+
+        self.send(m.chat_id, f"{self.pc_name}: {state} · DeskAgent {__version__}", m.user_id)
+
+    # ───────────── 5.0: voice notes ─────────────
+    def _voice(self, m: Incoming, user, msg_id: int) -> None:
+        from deskagent.ai import voice
+
+        sound = m.document or {}
+        if not sound.get("file_id"):
+            self.send(m.chat_id, "That voice note could not be read. Please send it again.", m.user_id)
+            return
+        if int(sound.get("duration") or 0) > voice.MAX_SECONDS:
+            self.send(m.chat_id, f"Voice notes up to {voice.MAX_SECONDS // 60} minutes, please.", m.user_id)
+            return
+        folder = Path(self.ctx.settings.resolved_data_dir) / "voice"
+        path = self.api.download(sound["file_id"], folder / safe_name(sound.get("file_name") or "voice.ogg"),
+                                 max_bytes=20 * 1024 * 1024)
+        try:
+            text = voice.transcribe(self.ctx, path.read_bytes(), str(sound.get("mime_type") or "audio/ogg"))
+        finally:
+            path.unlink(missing_ok=True)  # the sound is not kept
+        self.ctx.audit.record("telegram.voice", actor=f"{ACTOR_PREFIX}:{m.user_id}", source="telegram",
+                              details={"seconds": sound.get("duration"), "characters": len(text)})
+        self.send(m.chat_id, f"🎙 I heard: “{text[:1500]}”", m.user_id)
+        self._create_task(m, user, msg_id, text, "auto")
+
+    # ───────────── 4.1: scheduled jobs (off unless you switch them on) ─────────────
+    def _schedule(self, m: Incoming, user, rest: str, actor: str) -> None:
+        from deskagent.sessions import schedules as sch
+
+        prefs = self.ctx.preferences
+        items = list(prefs.get(sch.ITEMS_KEY, []) or [])
+        word, _, more = rest.strip().partition(" ")
+        word = word.lower()
+        if word in ("on", "off", "add", "remove", "delete") and not user.can_approve:
+            raise PermissionDenied("Only accounts that can approve actions may change scheduled jobs.")
+        if word in ("on", "off"):
+            prefs.set(sch.ON_KEY, word == "on", actor)
+            self.ctx.audit.record("schedules." + word, actor=actor, source="telegram")
+            self.send(m.chat_id, "Scheduled jobs are ON: they start by themselves at their times while DeskAgent is "
+                                 "open." if word == "on" else "Scheduled jobs are OFF: nothing starts by itself.",
+                      m.user_id)
+            return
+        if word == "add":
+            when, task_text = sch.parse(more)
+            if len(items) >= sch.MAX_ITEMS:
+                raise PermissionDenied(f"There are already {sch.MAX_ITEMS} scheduled jobs; remove one first.")
+            number = max([int(i.get("id", 0)) for i in items] + [0]) + 1
+            items.append({"id": number, "when": sch.when_text(when), "text": task_text[:3000], "chat_id": m.chat_id,
+                          "user_id": m.user_id, "last_run": None})
+            prefs.set(sch.ITEMS_KEY, items, actor)
+            off = "" if prefs.get(sch.ON_KEY, False) else " Scheduled jobs are OFF: send /schedule on to let them start."
+            self.send(m.chat_id, f"Scheduled job {number}: {when.describe()}: {task_text[:200]}.{off}", m.user_id)
+            return
+        if word in ("remove", "delete"):
+            keep = [i for i in items if str(i.get("id")) != more.strip().lstrip("#")]
+            if len(keep) == len(items):
+                self.send(m.chat_id, "No scheduled job with that number. /schedule lists them.", m.user_id)
+                return
+            prefs.set(sch.ITEMS_KEY, keep, actor)
+            self.send(m.chat_id, f"Scheduled job {more.strip()} removed.", m.user_id)
+            return
+        state = "ON" if prefs.get(sch.ON_KEY, False) else "OFF (nothing starts by itself; /schedule on)"
+        lines = []
+        for item in items:
+            try:
+                described = sch.parse(f"{item['when']} x")[0].describe()
+            except ValueError:
+                described = item.get("when", "?")
+            lines.append(f"{item.get('id')}. {described}: {str(item.get('text'))[:120]}")
+        self.send(m.chat_id, f"Scheduled jobs: {state}\n" + ("\n".join(lines) if lines else "None yet. Add one: "
+                             "/schedule add every monday 08:00 Build the weekly report"), m.user_id)
+
+    def _schedule_loop(self) -> None:
+        while not self._stop.wait(30):
+            try:
+                self.run_due_schedules()
+            except Exception:  # noqa: BLE001 - the clock must keep going
+                log.exception("Scheduled jobs check failed")
+
+    def run_due_schedules(self, now=None) -> list[int]:
+        """Start the jobs that are due now (only when scheduled jobs are on). Returns the new task ids."""
+        from datetime import datetime
+
+        from deskagent.sessions import schedules as sch
+
+        prefs = self.ctx.preferences
+        if not prefs.get(sch.ON_KEY, False):
+            return []
+        now = now or datetime.now()
+        items = list(prefs.get(sch.ITEMS_KEY, []) or [])
+        started = []
+        for item in items:
+            if not sch.due(item, now):
+                continue
+            item["last_run"] = now.isoformat(timespec="seconds")
+            user = self.users.by_telegram_id(int(item.get("user_id", 0)))
+            if user is None or not user.is_authorised:
+                continue  # whoever set it up is no longer allowed: it does not run
+            on_screen = bool(prefs.get("agent.screen_default", sys.platform == "win32"))
+            task = self.ctx.tasks.create_task(str(item["text"]), "telegram", requested_by=f"schedule:{item.get('id')}",
+                                              telegram_user_ref=user.id, on_screen=on_screen)
+            self.users.log_message(telegram_user_id=user.telegram_user_id, chat_id=int(item["chat_id"]),
+                                   direction="inbound", message_type="text",
+                                   content=self.ctx.redactor.redact(f"[scheduled job {item.get('id')}] {item['text']}"),
+                                   authorised=True, user_ref=user.id, task_id=task.id)
+            self.ctx.audit.record("schedules.run", actor=f"schedule:{item.get('id')}", source="telegram",
+                                  details={"task": task.id})
+            self.send(int(item["chat_id"]), f"⏰ Scheduled job {item.get('id')} started as task #{task.id}: "
+                                            f"{str(item['text'])[:200]}", user.telegram_user_id, task.id)
+            started.append(task.id)
+        if started:
+            prefs.set(sch.ITEMS_KEY, items, "schedule")
+            if self.engine is not None and hasattr(self.engine, "wake"):
+                self.engine.wake()
+        return started
+
+    def _refuse(self, incoming: Incoming) -> None:
+        if not incoming.name or incoming.chat_type != "private":
+            return  # strangers in a group get no answer (and nothing is done)
         last = self._unknown_replied.get(incoming.user_id, 0)
         if time.time() - last < UNKNOWN_REPLY_EVERY:
             return
@@ -349,7 +565,7 @@ class TelegramBot:
     def _dispatch(self, m: Incoming, user, msg_id: int) -> None:
         actor = f"{ACTOR_PREFIX}:{m.user_id}"
         if m.kind == "voice":
-            self.send(m.chat_id, "Voice notes are not supported yet. Please type the instruction.", m.user_id)
+            self._voice(m, user, msg_id)
             return
         if m.kind in ("document", "photo"):
             self._receive_file(m, user, msg_id)
@@ -383,6 +599,11 @@ class TelegramBot:
             "/ai": lambda: self._ai(m, user, rest, actor),
             "/failshots": lambda: self._failshots(m, rest, actor),
             "/diagnostics": lambda: self._diagnostics(m, user, actor),
+            "/update": lambda: self._update(m, user, rest, actor),
+            "/usehere": lambda: self._use_here(m, user, actor),
+            "/pcname": lambda: self._set_pc_name(m, rest, actor),
+            "/pcs": lambda: self._pcs(m),
+            "/schedule": lambda: self._schedule(m, user, rest, actor),
             "/continue": lambda: self._recover(m, rest, actor, True),
             "/discard": lambda: self._recover(m, rest, actor, False),
             "/takeover": lambda: (self._need_engine().take_control(actor=actor),
@@ -532,9 +753,14 @@ class TelegramBot:
             self.send(m.chat_id, f"Task #{task_id} is not waiting after an interruption.", m.user_id)
             return
         if go_on:
-            new = self.ctx.tasks.continue_interrupted(task_id, actor=actor)
-            self.send(m.chat_id, f"Continuing as task #{new.id}: it checks what was already done first.",
-                      m.user_id, new.id)
+            from deskagent.orchestration import resume
+
+            saved = resume.load(self.ctx.settings.resolved_data_dir, task_id)
+            new = self.ctx.tasks.continue_interrupted(task_id, actor=actor, resume=saved)
+            left = (f" with the {max(5, float(saved['asked']) - float(saved.get('minutes_used') or 0)):.0f} minutes "
+                    "that were left") if saved and saved.get("asked") else ""
+            self.send(m.chat_id, f"Continuing as task #{new.id}{left}: it checks what was already done first and "
+                                 "keeps the fix-later list.", m.user_id, new.id)
             if self.engine is not None and hasattr(self.engine, "wake"):
                 self.engine.wake()
         else:
@@ -795,6 +1021,29 @@ class TelegramBot:
                                  f"{event.payload.get('minutes', 10)} minutes, then carrying on where it was. "
                                  "A backup service (/ai backup NAME) avoids this.", target[1], task_id)
 
+    def _on_screen_blocked(self, event) -> None:
+        task_id = event.payload.get("task_id")
+        target = self.users.chat_for_task(task_id) if task_id else None
+        if target is not None:
+            self.send(target[0], f"🔒 Task #{task_id} is waiting: {event.payload.get('text')}. Unlock the PC (or "
+                                 "answer the prompt yourself) and it carries on by itself; its place is kept.",
+                      target[1], task_id)
+
+    def _on_screen_back(self, event) -> None:
+        task_id = event.payload.get("task_id")
+        target = self.users.chat_for_task(task_id) if task_id else None
+        if target is not None:
+            self.send(target[0], f"🔓 Task #{task_id}: the screen is available again, carrying on.", target[1],
+                      task_id)
+
+    def _on_stuck(self, event) -> None:
+        task_id = event.payload.get("task_id")
+        target = self.users.chat_for_task(task_id) if task_id else None
+        if target is not None:
+            self.send(target[0], f"⏳ Task #{task_id}: {event.payload.get('in_a_row')} steps in a row failed. Waiting a "
+                                 "minute, then carrying on with other parts; the failed ones are retried at the end. "
+                                 f"Last problem: {str(event.payload.get('error') or '')[:200]}", target[1], task_id)
+
     def _on_step(self, event) -> None:
         if event.payload.get("status") != "running":
             return
@@ -920,6 +1169,38 @@ class TelegramBot:
         self.send(m.chat_id, f"Progress messages {'every ' + str(minutes) + ' min' if minutes else 'off'}.",
                   m.user_id)
 
+    updater = None  # set by the app (deskagent.maintenance.updater.Updater)
+
+    def _update(self, m: Incoming, user, rest: str, actor: str) -> None:
+        if not user.can_approve:
+            raise PermissionDenied("Only accounts that can approve actions may update DeskAgent.")
+        if self.updater is None:
+            self.send(m.chat_id, "Updates run from the DeskAgent app (not from `telegram run`).", m.user_id)
+            return
+        updater = self.updater
+        words = rest.strip().lower().split()
+        if words[:1] == ["delay"]:
+            if len(words) < 2 or not words[1].isdigit() or int(words[1]) > 168:
+                self.send(m.chat_id, "Send /update delay 24 (hours, 0-168): this PC then takes a new version that "
+                                     "long after it comes out.", m.user_id)
+                return
+            self.ctx.preferences.set("update.delay_hours", int(words[1]), actor)
+            self.send(m.chat_id, f"This PC now takes new versions {int(words[1])} hour(s) after they come out.",
+                      m.user_id)
+            return
+        if rest.strip().lower() in ("now", "install"):
+            self.send(m.chat_id, "Checking GitHub and installing if there is a newer version…", m.user_id)
+            threading.Thread(target=lambda: self.send(m.chat_id, updater.install(), m.user_id),
+                             name="deskagent-update-now", daemon=True).start()
+            return
+        status = updater.check()
+        text = status.describe()
+        if status.available:
+            text += " Send /update now to install it" + (" (it also installs by itself when no task is running)."
+                                                        if self.ctx.preferences.get("update.auto_install", True)
+                                                        else ".")
+        self.send(m.chat_id, text, m.user_id)
+
     def _diagnostics(self, m: Incoming, user, actor: str) -> None:
         if not user.can_approve:
             raise PermissionDenied("Only accounts that can approve actions may get the diagnostics report.")
@@ -1044,6 +1325,9 @@ class TelegramBot:
         self.ctx.bus.subscribe("task.status", self._on_status)
         self.ctx.bus.subscribe("task.step", self._on_step)
         self.ctx.bus.subscribe("task.waiting_for_ai", self._on_waiting_for_ai)
+        self.ctx.bus.subscribe("task.stuck", self._on_stuck)
+        self.ctx.bus.subscribe("task.screen_blocked", self._on_screen_blocked)
+        self.ctx.bus.subscribe("task.screen_back", self._on_screen_back)
         self.ctx.bus.subscribe("agent.emergency_stop", self._on_emergency)
         self.ctx.bus.subscribe("agent.paused", self._on_paused)
         self.ctx.bus.subscribe("session.break", self._on_session_break)
@@ -1058,7 +1342,11 @@ class TelegramBot:
         chat_id, user_id = target
         ok = event.payload.get("ok")
         summary = event.payload.get("summary") or ""
-        head = f"✅ Task #{task_id} finished" if ok else f"⚠️ Task #{task_id} did not finish"
+        problems = int(event.payload.get("problems") or 0)
+        if ok and problems:
+            head = f"🟡 Task #{task_id} finished, {problems} problem(s) not solved"
+        else:
+            head = f"✅ Task #{task_id} finished" if ok else f"⚠️ Task #{task_id} did not finish"
         self.send(chat_id, f"{head}\n\n{summary}{self._report(task_id)}", user_id, task_id)
         if ok:
             files = self._result_files(task_id)

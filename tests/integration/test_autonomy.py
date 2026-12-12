@@ -118,9 +118,11 @@ def test_recovers_when_the_redo_works(ctx, home):  # noqa: F811
                       "The notes say hello.")
     done = make_engine(ctx, home, llm).run_task(ctx.tasks.create_task("read my notes", "desktop").id)
     assert done.status == TaskStatus.COMPLETED, done.error_message
-    assert "FAILED: " in llm.calls[1][1].content and "another approach" in llm.calls[1][1].content
+    prompt = llm.calls[1][1].content
+    assert "FAILED (problem #1)" in prompt and "different way" in prompt and "carries on" in prompt
     statuses = [s["status"] for s in ctx.tasks.steps(done.id)]
-    assert statuses == ["skipped", "succeeded"]
+    assert statuses == ["failed", "succeeded"]  # the failure stays on record; the redo fixed it
+    assert "Fixed along the way" in done.result_summary and "not solved" not in done.result_summary
 
 
 def test_giving_up_after_a_failure_is_not_success(ctx, home):  # noqa: F811
@@ -131,11 +133,58 @@ def test_giving_up_after_a_failure_is_not_success(ctx, home):  # noqa: F811
     assert ctx.tasks.steps(done.id)[0]["status"] == "failed"
 
 
-def test_recovery_is_limited(ctx, home):  # noqa: F811
+def test_the_same_failure_is_counted_once_and_not_retried_blindly(ctx, home):  # noqa: F811
     bad = plan(("Read", "files.read_text", {"path": "Documents/missing.txt"}))
-    llm = ScriptedLLM(*([bad] * 6))
-    done = make_engine(ctx, home, llm).run_task(ctx.tasks.create_task("read", "desktop").id)
-    assert done.status == TaskStatus.FAILED and len(llm.calls) == 4  # first try + 3 recoveries
+    llm = ScriptedLLM(*([bad] * 3))
+    engine = make_engine(ctx, home, llm)
+    done = engine.run_task(ctx.tasks.create_task("read", "desktop").id)
+    assert done.status == TaskStatus.FAILED  # nothing at all worked
+    assert len(engine._problems.items) == 1 and engine._problems.items[0].attempts == 3
+    assert "do NOT try it now" in llm.calls[2][1].content  # told to move on after the second identical failure
+
+
+def test_a_failure_does_not_stop_the_rest_of_the_job(ctx, home):  # noqa: F811
+    (home / "Documents" / "b.txt").write_text("bee")
+    llm = ScriptedLLM(plan(("Read a", "files.read_text", {"path": "Documents/a.txt"}), more=True),
+                      plan(("Read b", "files.read_text", {"path": "Documents/b.txt"})),   # carries on, then finishes
+                      plan(("Look for a again", "files.list_dir", {"path": "Documents"})),  # fix-up phase
+                      "Read b; a is missing.")
+    done = make_engine(ctx, home, llm).run_task(ctx.tasks.create_task("read a and b", "desktop").id)
+    assert done.status == TaskStatus.COMPLETED, done.error_message
+    assert done.result_summary.startswith("Finished, with 1 problem(s) not solved")
+    assert "Not solved:\n- #1 Read a" in done.result_summary
+    assert "FIX-UP PHASE" in llm.calls[2][1].content and "#1 Read a" in llm.calls[2][1].content
+    assert [s["status"] for s in ctx.tasks.steps(done.id)] == ["failed", "succeeded", "succeeded"]
+
+
+def test_the_ai_can_report_a_problem_fixed(ctx, home):  # noqa: F811
+    (home / "Documents" / "b.txt").write_text("bee")
+    llm = ScriptedLLM(plan(("Read a", "files.read_text", {"path": "Documents/a.txt"})),
+                      plan(("Read b instead", "files.list_dir", {"path": "Documents"})),
+                      json.dumps({"goal": "g", "fixed": [1], "steps": [
+                          {"description": "Tell", "tool": "agent.reply", "arguments": {"text": "ok"}}]}),
+                      "Done.")
+    done = make_engine(ctx, home, llm).run_task(ctx.tasks.create_task("read a", "desktop").id)
+    assert done.status == TaskStatus.COMPLETED and "solved another way" in done.result_summary
+
+
+def test_failures_in_a_row_pause_then_stop_with_the_report(ctx, home):  # noqa: F811
+    from deskagent.orchestration import engine as engine_module
+
+    bad = [plan((f"Read {i}", "files.read_text", {"path": f"Documents/missing{i}.txt"})) for i in range(30)]
+    llm = ScriptedLLM(*bad)
+    engine = make_engine(ctx, home, llm)
+    engine.STUCK_WAIT = 0
+    engine_module.MAX_ROUNDS, saved = 100, engine_module.MAX_ROUNDS
+    stuck = []
+    ctx.bus.subscribe("task.stuck", lambda e: stuck.append(e.payload["in_a_row"]))
+    try:
+        done = engine.run_task(ctx.tasks.create_task("read", "desktop").id)
+    finally:
+        engine_module.MAX_ROUNDS = saved
+    assert stuck == [8, 16] and len(llm.calls) == engine_module.STUCK_STOP_AFTER
+    assert done.status == TaskStatus.FAILED and "in a row failed" in done.error_message
+    assert "Not solved:" in done.error_message
 
 
 def test_no_means_no_without_workarounds(ctx, home):  # noqa: F811

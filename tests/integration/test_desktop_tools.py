@@ -128,8 +128,10 @@ def test_open_app_and_folder(tctx, fake, monkeypatch):
     assert ok and result.data["new"] and "Calculator" in result.observation
     result, ok = run("desktop.open_app", {"app": "Documents/Reports"}, tctx)
     assert ok and result.data["title"] == "Reports"
-    with pytest.raises(EnvironmentProblem, match="not a known app"):
+    with pytest.raises(PermissionDenied, match="does not open"):  # 3.0: any app by name, but never a terminal
         run("desktop.open_app", {"app": "cmd"}, tctx)
+    with pytest.raises(PermissionDenied):
+        run("desktop.open_app", {"app": "Windows PowerShell"}, tctx)
     assert tctx.desktop_lock.owner is None  # lock released after each action
 
 

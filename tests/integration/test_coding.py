@@ -141,7 +141,9 @@ def test_require_pass_fails_the_step_on_red_tests(ctx, home):  # noqa: F811
              ("Verify", "code.run_tests", {"project": "red", "require_pass": True})))
     task = ctx.tasks.create_task("make red", "desktop")
     done = make_engine(ctx, home, llm).run_task(task.id)
-    assert done.status == TaskStatus.FAILED and "1 failed" in done.error_message
+    # 3.0: the project was made, so the task finishes, but the red tests are reported as not solved
+    assert done.status == TaskStatus.COMPLETED and "not solved" in done.result_summary
+    assert "Not solved:" in done.result_summary and "1 failed" in done.result_summary
 
 
 def test_review_mode_cannot_edit_code(ctx, home):  # noqa: F811
@@ -171,7 +173,8 @@ def test_calc_run_mistakes_are_caught(ctx, home):  # noqa: F811
     done = make_engine(ctx, home, llm).run_task(task.id)
     round_two = llm.calls[1][1].content
     assert "will NOT run" in round_two and "tests/" in round_two
-    assert done.status == TaskStatus.FAILED and "has not been read" in done.error_message
+    assert done.status == TaskStatus.COMPLETED and "has not been read" in done.result_summary
+    assert "Not solved:" in done.result_summary
     project = ctx.settings.resolved_workspace_dir / "projects" / "calc"
     assert "def greet" in (project / "calc" / "main.py").read_text()  # untouched
 

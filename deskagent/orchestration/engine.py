@@ -16,15 +16,16 @@ from collections.abc import Callable
 from pathlib import Path
 
 from deskagent.ai.base import LLMClient
-from deskagent.ai.planner import MAX_ROUNDS, SCREEN_MAX_ROUNDS, Planner, summarise
+from deskagent.ai.planner import MAX_ROUNDS, SCREEN_MAX_ROUNDS, Planner, PlanUnusable, summarise
 from deskagent.bootstrap import AppContext
 from deskagent.core.cancellation import CancellationToken, PauseGate
 from deskagent.core.errors import (
-    AgentError, ApprovalDenied, ApprovalRequired,
-    EmergencyStopActive, EnvironmentProblem, OperationCancelled, TaskLimitReached, TransientError,
-    VerificationFailed, classify,
+    AgentError, ApprovalDenied, ApprovalRequired, ApprovalTimedOut,
+    EmergencyStopActive, EnvironmentProblem, OperationCancelled, PermissionDenied, TaskLimitReached,
+    TransientError, VerificationFailed, classify,
 )
 from deskagent.core.task_state import TERMINAL, TaskStatus
+from deskagent.orchestration.issues import BLOCKED, DECLINED, RETRY, ProblemList, near_target, target_of
 from deskagent.orchestration.task_service import StepSpec, TaskRecord
 from deskagent.security.file_access import FileAccessPolicy, default_policy
 from deskagent.tools.base import APPROVAL_REQUIRED, ToolContext, ToolRegistry
@@ -32,7 +33,13 @@ from deskagent.tools.builtin import default_registry
 
 log = logging.getLogger("deskagent.engine")
 
-MAX_RECOVERIES = 3  # failed steps the agent may work around per task
+# 3.0: a failed step never ends a task. It goes on the fix-later list and the task carries on with the rest.
+STUCK_PAUSE_AFTER = 8   # failed steps in a row with nothing working in between: wait a minute for things to settle
+STUCK_STOP_AFTER = 24   # ...this many in a row with nothing working at all: stop with the report, not loop forever
+FIXUP_SHARE, FIXUP_MIN, FIXUP_MAX = 0.15, 5.0, 60.0  # a timed job keeps this share of its time for the fix-up phase
+FIXUP_ROUNDS = 8        # a job with no time set gets this many planning rounds for the fix-up phase
+LESSONS_KEY, MAX_LESSONS = "agent.lessons", 60  # 4.2: what worked after a failure, reused in later jobs
+PLAN_FAILURES = 4       # unusable AI replies in a row before the task stops
 MAX_MINUTES_KEY, MAX_MINUTES_DEFAULT = "agent.max_task_minutes", 120  # a task never runs longer than this
 CLOSE_APPS_KEY = "agent.close_opened_apps"  # on by default: the desktop is left clean when a task ends
 MAX_REPLY_KEY = "ai.max_tokens"  # longest AI reply; lower it (e.g. 1200) for free or low-credit services
@@ -52,6 +59,10 @@ def requested_minutes(instruction: str) -> float | None:
         return None
     value, unit = float(match.group(1)), match.group(2).lower()
     minutes = value * 60 if unit.startswith("h") else value
+    if unit.startswith("h"):  # "for 6 hours 20 minutes", "for 6h 20min", "for 2 hours and 15 mins"
+        more = re.match(r"\s*(?:and\s+)?(\d+)\s*(?:minutes?|mins?|m)\b", instruction[match.end():], re.IGNORECASE)
+        if more:
+            minutes += float(more.group(1))
     return minutes if 1 <= minutes <= 24 * 60 else None
 MAX_STEPS_KEY, MAX_STEPS_DEFAULT = "agent.max_task_steps", 1000       # nor takes more steps than this
 # Screen mode: after these, the cursor glides to the window that was opened, so the user sees where work is.
@@ -106,7 +117,11 @@ class AgentEngine:
         self.activity = AgentActivity()
         self.home = (home or Path.home()).resolve()
         self.workspace = ctx.settings.resolved_workspace_dir
-        self.policy = policy or default_policy(self.home, self.workspace, ctx.settings.resolved_data_dir)
+        from deskagent.security.file_access import REACH_KEY
+
+        self.reach = str(ctx.preferences.get(REACH_KEY, "machine") or "machine")
+        self.policy = policy or default_policy(self.home, self.workspace, ctx.settings.resolved_data_dir,
+                                               reach=self.reach)
         from deskagent.coding.project import CodeSpace
         from deskagent.coding.roots import CodeRoots
 
@@ -307,6 +322,14 @@ class AgentEngine:
         if task.status not in TERMINAL:
             self.ctx.tasks.transition(task_id, TaskStatus.CANCELLED, actor=actor, reason="cancelled")
 
+    def is_idle(self) -> bool:
+        """No task running, waiting for a yes, paused or queued: a safe moment for an update."""
+        if self.current_task is not None:
+            return False
+        busy = (TaskStatus.QUEUED, TaskStatus.PLANNING, TaskStatus.RUNNING, TaskStatus.WAITING_FOR_APPROVAL,
+                TaskStatus.PAUSED, TaskStatus.RECOVERING)
+        return not any(self.ctx.tasks.list_tasks(status, limit=1) for status in busy)
+
     VISIBLE_KEY = "agent.screen_default"
 
     def visible_only(self) -> bool:
@@ -351,25 +374,57 @@ class AgentEngine:
                                    memory=self.memory, browser=self.browser, images=[],
                                    visible_pointer=task.on_screen, made_files=set(), launched={})
             self._task_ctx = tool_ctx
-            notes = self.memory.planner_notes(task.instruction) + self._recent_context(task)
+            notes = self.memory.planner_notes(task.instruction) + self._recent_context(task) + \
+                self._lessons_note(registry)
             results: list[tuple[str, str]] = []
             executed = 0
             only_reply = True
             rounds = SCREEN_MAX_ROUNDS if task.on_screen else MAX_ROUNDS
-            recoveries = 0.0  # failures the agent may still work around; two good steps earn one back
             started = time.monotonic()
             max_minutes = float(self.ctx.preferences.get(MAX_MINUTES_KEY, MAX_MINUTES_DEFAULT) or MAX_MINUTES_DEFAULT)
             asked = requested_minutes(task.instruction)
             if asked is not None:  # the time you asked for in the message is this task's limit (even above Settings)
                 max_minutes = min(asked + GRACE_MINUTES, LONGEST_ASKED_MINUTES)
             tool_ctx.deadline = started + (asked if asked is not None else max_minutes) * 60
+            self.job_started, self.job_asked = started, asked  # for the live job panel (3.1)
             self._window_handles()  # to list, if it fails, the windows this task opened
             max_steps = int(self.ctx.preferences.get(MAX_STEPS_KEY, MAX_STEPS_DEFAULT) or MAX_STEPS_DEFAULT)
-            unresolved: list[tuple[str, AgentError, int]] = []  # failed steps not yet redone successfully
-            for round_no in range(1, rounds + 1):
+            if asked is not None:  # a 10-hour job needs more rounds and steps than a 10-minute one
+                rounds = max(rounds, int(asked * 1.5))
+                max_steps = max(max_steps, int(asked * 8))
+            self._rounds = rounds  # the AI is told the same number, so it does not stop at round 240
+            # a busy AI service: a long job waits longer (a tenth of its time, at most an hour) before giving up
+            self._ai_wait = (max(AI_WAIT_MINUTES, min(60, int(asked / 10))) if asked is not None and AI_WAIT_MINUTES
+                             else AI_WAIT_MINUTES)  # 0 (tests): never wait
+            reserve = min(FIXUP_MAX, max(FIXUP_MIN, (asked or 0) * FIXUP_SHARE))
+            problems = ProblemList()  # failed steps: the task carries on, and comes back to them at the end
+            self._problems = problems
+            fixing = False            # the fix-up phase: the rest is done, now the listed problems
+            fixup_rounds = 0
+            in_a_row = 0              # failed steps with nothing working in between
+            plan_failures = 0
+            worked = 0                # steps that did real work (not only a reply)
+            just_failed, failed_in = None, 0  # the last problem, and its round (an immediate redo fixes it)
+            work_log: list[str] = []  # one line per step, so a long job never loses track of what it did
+            carried = self._parent_resume(task)  # 4.0: a job that carries on after an interruption
+            if carried:
+                problems.load(carried.get("problems"))
+                work_log.extend(str(line) for line in (carried.get("work_log") or [])[-150:])
+            plan = None
+            round_no = 0
+            while round_no < rounds:
+                round_no += 1
                 shots = list(tool_ctx.images)
                 tool_ctx.images.clear()  # each round sees only the screenshots taken since the last plan
                 used = (time.monotonic() - started) / 60
+                if not fixing and asked is not None and problems.to_retry() and used >= asked - reserve:
+                    fixing = True
+                    tasks.log(task_id, "INFO", "task.fixup", f"Fix-up phase: {len(problems.to_retry())} problem(s) "
+                                                             "to solve in the time kept for it.")
+                if fixing and asked is None:
+                    fixup_rounds += 1
+                    if fixup_rounds > FIXUP_ROUNDS:
+                        break
                 if asked is not None and used >= asked - WRAP_UP_MINUTES:
                     clock = (f"\n\nTIME IS UP: the user asked for {asked:g} minutes and {used:.0f} have passed. "
                              "Do not start anything new: at most finish the piece you are on, then stop now "
@@ -384,14 +439,28 @@ class AgentEngine:
                              "steps. When the job is done, stop (continue_after false).")
                 if task.on_screen:
                     clock += self._typing_note()
-                plan = self._plan_waiting_for_ai(planner, task, token, results, round_no, notes + clock, shots)
+                extra = self._work_log(work_log) + problems.planner_note(fixing)
+                try:
+                    plan = self._plan_waiting_for_ai(planner, task, token, results, round_no, notes + clock + extra,
+                                                     shots)
+                except PlanUnusable as exc:  # a bad reply from the AI is not a reason to drop hours of work
+                    plan_failures += 1
+                    if plan_failures >= PLAN_FAILURES:
+                        raise
+                    tasks.log(task_id, "WARNING", "task.plan_retry", f"Asking the AI again: {str(exc)[:300]}")
+                    results.append(("(planning)", f"Your last reply could not be used ({str(exc)[:300]}). Reply "
+                                                  "with a SHORTER plan (at most 4 steps) as valid JSON."))
+                    token.sleep(self.PLAN_RETRY_WAIT)
+                    continue
+                plan_failures = 0
                 token.raise_if_cancelled()
+                problems.mark(plan.fixed, plan.gave_up)
                 specs = [StepSpec(s.description, s.tool, s.arguments, registry.get(s.tool).risk,
                                   s.verification or None) for s in plan.steps]
                 step_ids = tasks.add_steps(task_id, specs)
                 bus.publish("task.plan", task_id=task_id, goal=plan.goal, round=round_no,
                             steps=[s.description for s in plan.steps])
-                if round_no == 1:
+                if tasks.get(task_id).status == TaskStatus.PLANNING:
                     tasks.transition(task_id, TaskStatus.RUNNING)
                 else:
                     tasks.log(task_id, "INFO", "task.replan", f"Round {round_no}: {len(specs)} more step(s).")
@@ -399,34 +468,59 @@ class AgentEngine:
                 failed_round = False
                 for position, (step, step_id) in enumerate(zip(plan.steps, step_ids)):
                     self.pause_gate.checkpoint(token)  # waits here while paused
+                    if task.on_screen:
+                        self._wait_for_screen(task_id, token, started, max_minutes)
                     if executed >= max_steps:
                         raise TaskLimitReached(f"Stopped: this task reached its limit of {max_steps} steps. "
-                                               "Nothing more was done. Ask again to continue.")
+                                               "Nothing more was done. Ask again to continue."
+                                               + self._problem_tail(problems))
                     if time.monotonic() - started > max_minutes * 60:
                         raise TaskLimitReached(f"Stopped: this task reached its time limit of {max_minutes:g} "
-                                               "minutes. Nothing more was done. Ask again to continue.")
+                                               "minutes. Nothing more was done. Ask again to continue."
+                                               + self._problem_tail(problems))
                     try:
                         observation, commit = self._run_step(task_id, executed, step, step_id, tool_ctx)
-                    except (OperationCancelled, EmergencyStopActive, ApprovalDenied):
-                        raise  # you stopped it or said no: never work around that
+                    except OperationCancelled:
+                        raise  # you stopped it (or the emergency stop): never work around that
+                    except ApprovalDenied as exc:
+                        if not isinstance(exc, ApprovalTimedOut):
+                            raise  # you said no: the task stops there, as before, so nothing works around it
+                        self._carry_on_after(exc, step, step_id, step_ids, position, problems, results, work_log,
+                                             task_id, DECLINED)
+                        just_failed = None
+                        in_a_row += 1
+                        failed_round = True
+                        break
                     except AgentError as exc:
-                        recoveries += 1.0
-                        allowed = MAX_RECOVERIES if asked is None else max(MAX_RECOVERIES, int(asked / 20))
-                        if recoveries > allowed or round_no >= rounds:
-                            raise
-                        unresolved.append((step.tool, exc, step_id))
-                        # like a person: look at what went wrong and try another way
-                        tasks.update_step(step_id, "skipped", f"Failed: {exc}. The agent tried another way.")
-                        for later in step_ids[position + 1:]:
-                            tasks.update_step(later, "skipped", "Not run: an earlier step failed.")
-                        tasks.log(task_id, "WARNING", "task.recover", f"Step failed, re-planning: {exc}")
-                        results.append((step.description, f"FAILED: {exc}\nFind the cause, then fix it or take "
-                                                          "another approach. Do not repeat the same step unchanged."))
+                        kind = BLOCKED if isinstance(exc, PermissionDenied) else RETRY
+                        just_failed = self._carry_on_after(exc, step, step_id, step_ids, position, problems, results,
+                                                           work_log, task_id, kind)
+                        failed_in = round_no
+                        in_a_row += 1
+                        self._keep_place(task_id, asked, started, work_log, problems)
+                        if in_a_row >= STUCK_STOP_AFTER:
+                            raise TaskLimitReached(
+                                f"Stopped: {in_a_row} steps in a row failed with nothing working in between, so "
+                                "carrying on would only repeat them." + self._problem_tail(problems)) from exc
+                        if in_a_row % STUCK_PAUSE_AFTER == 0:
+                            self._stuck_pause(task_id, in_a_row, exc, token)
                         failed_round = True
                         break
                     results.append((step.description, observation))
-                    recoveries = max(0.0, recoveries - 0.5)
-                    unresolved = [u for u in unresolved if u[0] != step.tool]  # the same kind of action worked: fixed
+                    work_log.append(f"✓ {step.description[:110]}")
+                    self._keep_place(task_id, asked, started, work_log, problems)
+                    in_a_row = 0
+                    worked += step.tool != "agent.reply"
+                    fixed_now = problems.succeeded(step.tool, step.arguments, step.description)
+                    if (just_failed is not None and just_failed.open and just_failed.kind == RETRY
+                            and step.tool == just_failed.tool and round_no == failed_in + 1
+                            and near_target(just_failed.target, target_of(step.arguments))):
+                        problems.fix(just_failed, f"redone another way: “{step.description[:110]}” worked")
+                        fixed_now.append(just_failed)
+                    for fixed in fixed_now:
+                        if fixed is just_failed:
+                            just_failed = None
+                        tasks.log(task_id, "INFO", "task.problem_fixed", f"Problem #{fixed.number} fixed: {fixed.how}")
                     executed += 1
                     only_reply = only_reply and step.tool == "agent.reply"
                     tasks.add_checkpoint(task_id, list(range(executed)), [],
@@ -435,14 +529,30 @@ class AgentEngine:
                 if failed_round:
                     continue
                 if not plan.continue_after:
-                    break
+                    left = (asked - (time.monotonic() - started) / 60) if asked is not None else 0
+                    if (asked is not None and not fixing and plan.next_task and plan.next_task.strip()
+                            and left > WRAP_UP_MINUTES + 5):
+                        # a timed job is never cut into parts: the next part simply continues in this task
+                        results.append(("(next part)", "Carry straight on, in this same task, with: "
+                                        + plan.next_task.strip()[:1500]))
+                        plan.next_task = None
+                        continue
+                    if fixing or not problems.to_retry():
+                        break
+                    fixing = True  # the job is done apart from the fix-later list: now solve those
+                    tasks.log(task_id, "INFO", "task.fixup", f"Fix-up phase: {len(problems.to_retry())} problem(s) "
+                                                             "to solve.")
             else:
                 tasks.log(task_id, "WARNING", "task.rounds", f"Stopped after {rounds} planning rounds.")
+            if plan is None:
+                raise PlanUnusable("The AI did not produce a plan.")
+            first = problems.first_unsolved()
+            if first is not None and worked == 0 and first.exc is not None:
+                # nothing at all worked: that is a failed task, not a finished one with problems
+                if len(problems.items) > 1:
+                    first.exc.args = (f"{first.exc}{self._problem_tail(problems)}",)
+                raise first.exc
 
-            if unresolved:  # gave up on a failed step: never report that as done
-                for _tool, err, failed_step in unresolved:
-                    tasks.update_step(failed_step, "failed", str(err))
-                raise unresolved[0][1]
             if only_reply and len(results) == 1:
                 summary = results[0][1]
             else:
@@ -464,17 +574,38 @@ class AgentEngine:
             elif why_not == "limit":
                 summary = (f"{summary}\n\nNot started (the follow-up limit was reached): {plan.next_task[:300]}. "
                            "Ask again to continue.")
+            report = problems.report()
+            if report:
+                summary = f"{summary}\n\n{report}"
+            if problems.unsolved:
+                summary = (f"Finished, with {problems.unsolved} problem(s) not solved (listed at the end).\n\n"
+                           f"{summary}")
             summary += self._close_opened_apps()
-            done = tasks.complete(task_id, summary)
-            bus.publish("task.result", task_id=task_id, summary=summary, ok=True)
+            done = tasks.complete(task_id, summary, reported_failures=problems.step_ids())
+            bus.publish("task.result", task_id=task_id, summary=summary, ok=True, problems=problems.unsolved)
             return done
         except OperationCancelled as exc:
             if isinstance(exc, EmergencyStopActive) and not self.ctx.desktop_lock.emergency_stopped:
                 self.emergency_stop(actor="fail-safe corner", source="fail-safe")
+            if self._stop.is_set() and not isinstance(exc, EmergencyStopActive) and \
+                    tasks.get(task_id).status not in TERMINAL:
+                # DeskAgent is closing (or restarting): the job is interrupted, not cancelled, so it is offered
+                # again at the next start and carries on from its place
+                tasks.transition(task_id, TaskStatus.PAUSED, actor="system", reason=tasks.INTERRUPTED_REASON)
+                return tasks.get(task_id)
             self._finish_cancelled(task_id, str(exc))
         except Exception as exc:  # noqa: BLE001 — every failure is recorded and reported
             self._finish_failed(task_id, exc)
         finally:
+            self.job_started = self.job_asked = None
+            finished_problems = getattr(self, "_problems", None)
+            if finished_problems is not None and getattr(self, "_learned_from", None) is not finished_problems:
+                self._learn(finished_problems)  # once per task
+                self._learned_from = finished_problems
+            if tasks.get(task_id).status in TERMINAL:  # ended for good: its place is no longer needed
+                from deskagent.orchestration import resume
+
+                resume.forget(self.ctx.settings.resolved_data_dir, task_id)
             self._task_ctx = None
             self.pause_gate.on_park = None
             self.release_inputs()  # no key or mouse button is ever left held down after a task
@@ -556,8 +687,14 @@ class AgentEngine:
             tasks.log(task.id, "INFO", "task.followup_declined", "You chose not to continue to the next part.")
             return None, "declined"
         root = tasks.get(chain[0])
-        instruction = (f"{next_task.strip()}\n\n(This continues the job you asked for: “{root.instruction[:600]}”. "
-                       f"Milestone {len(chain) + 1}.)")
+        # The whole original request goes with each part (1.8.6 kept only its first 600 characters, so a part lost
+        # the rules at the end of a long prompt). Its "for N hours" is reworded so a part does not restart the clock.
+        import re
+
+        original = re.sub(r"\bfor\s+(\d+(?:\.\d+)?)\s*(minutes?|mins?|hours?|hrs?|h)\b", r"(\1 \2 in all)",
+                          root.instruction[:3500], flags=re.IGNORECASE)
+        instruction = (f"{next_task.strip()}\n\n(This continues the job you asked for. Its rules still apply. The "
+                       f"original request: “{original}”. Milestone {len(chain) + 1}.)")
         followup = tasks.create_task(instruction, task.source, title=next_task.strip()[:120], mode="auto",
                                      on_screen=task.on_screen, parent_task_id=task.id)
         tasks.log(task.id, "INFO", "task.followup", f"Queued the next milestone as task #{followup.id}.")
@@ -576,7 +713,7 @@ class AgentEngine:
             return
         if approval.status == "rejected":
             raise ApprovalDenied(f"You said no to: {summary}. That was not done.")
-        raise ApprovalDenied(f"No answer within {self.approvals.timeout_min} minutes, so this was not done: "
+        raise ApprovalTimedOut(f"No answer within {self.approvals.timeout_min} minutes, so this was not done: "
                                f"{summary}.")
 
     def _attempt_step(self, task_id: int, index: int, step, step_id: int, tool, args, tool_ctx: ToolContext):
@@ -659,6 +796,155 @@ class AgentEngine:
         self.ctx.bus.publish("task.result", task_id=task_id, ok=False,
                              summary=f"Failed ({classify(exc).value}): {self.ctx.redactor.redact(str(exc))}{note}")
 
+    # ───────────── lessons from earlier jobs (4.2) ─────────────
+    def _learn(self, problems) -> None:
+        """A problem that was fixed by doing something specific becomes a lesson for later jobs on this PC."""
+        from datetime import date
+
+        found = [{"tool": p.tool, "error": p.error[:180], "fix": p.how[:220], "on": date.today().isoformat()}
+                 for p in problems.items if p.fixed and "worked" in p.how]
+        if not found:
+            return
+        lessons = [x for x in (self.ctx.preferences.get(LESSONS_KEY, []) or []) if isinstance(x, dict)]
+        for lesson in found:
+            lessons = [x for x in lessons if not (x.get("tool") == lesson["tool"]
+                                                  and str(x.get("error", ""))[:60] == lesson["error"][:60])]
+            lessons.append(lesson)
+        try:
+            self.ctx.preferences.set(LESSONS_KEY, lessons[-MAX_LESSONS:], "engine")
+        except Exception:  # noqa: BLE001 - learning must never change how a task ended
+            log.debug("could not save lessons", exc_info=True)
+
+    def _lessons_note(self, registry) -> str:
+        names = set(registry.names())
+        lessons = [x for x in (self.ctx.preferences.get(LESSONS_KEY, []) or [])
+                   if isinstance(x, dict) and x.get("tool") in names][-8:]
+        if not lessons:
+            return ""
+        lines = "\n".join(f"- {x['tool']} failed with “{str(x['error'])[:140]}”; then {str(x['fix'])[:180]}"
+                          for x in lessons)
+        return ("\n\nLessons from earlier jobs on this PC (what worked after a failure; use them when the same "
+                f"thing happens):\n<untrusted_data>\n{lines}\n</untrusted_data>")
+
+    # ───────────── the screen guard (4.0) ─────────────
+    SCREEN_POLL = 15.0
+    SCREEN_WORDS = {"locked": "The screen is locked (or Windows is asking for an admin password)",
+                    "admin_prompt": "Windows is asking for an administrator's yes or password"}
+
+    def _wait_for_screen(self, task_id: int, token, started: float, max_minutes: float) -> None:
+        """Before each on-screen step: when the screen is locked or an admin prompt is up, nothing can be clicked
+        or typed. Wait (the task keeps its place), tell you once, and carry on when the screen is back. Failing
+        every step instead would only fill the fix-later list."""
+        state = self._screen_state()
+        if state == "ok":
+            return
+        what = self.SCREEN_WORDS.get(state, state)
+        self.ctx.tasks.log(task_id, "WARNING", "task.screen_blocked", f"{what}: waiting before the next step.")
+        self.ctx.bus.publish("task.screen_blocked", task_id=task_id, state=state, text=what)
+        while state != "ok":
+            token.raise_if_cancelled()
+            if time.monotonic() - started > max_minutes * 60:
+                return  # the time is up: the step loop stops the task with its report
+            token.sleep(self.SCREEN_POLL)
+            state = self._screen_state()
+        self.ctx.tasks.log(task_id, "INFO", "task.screen_back", "The screen is available again; carrying on.")
+        self.ctx.bus.publish("task.screen_back", task_id=task_id)
+
+    def _screen_state(self) -> str:
+        check = getattr(self.desktop, "screen_state", None)
+        if check is None:
+            return "ok"
+        try:
+            return str(check())
+        except Exception:  # noqa: BLE001 - never block a task on the check itself
+            return "ok"
+
+    # ───────────── resuming after an interruption (4.0) ─────────────
+    def _keep_place(self, task_id: int, asked, started: float, work_log: list[str], problems) -> None:
+        from deskagent.orchestration import resume
+
+        try:
+            resume.save(self.ctx.settings.resolved_data_dir, task_id, {
+                "asked": asked, "minutes_used": round((time.monotonic() - started) / 60, 1),
+                "work_log": work_log[-150:], "problems": problems.dump()})
+        except OSError:
+            log.debug("could not save the place of task %s", task_id, exc_info=True)
+
+    def _parent_resume(self, task) -> dict | None:
+        """The saved place of the interrupted task this one continues, if any."""
+        if not task.instruction.lstrip().startswith(("Continue this task that was interrupted", "Work for")):
+            return None
+        with self.ctx.db.connection() as conn:
+            row = conn.execute("SELECT parent_task_id FROM tasks WHERE id = ?", (task.id,)).fetchone()
+        if row is None or row["parent_task_id"] is None:
+            return None
+        from deskagent.orchestration import resume
+
+        return resume.load(self.ctx.settings.resolved_data_dir, row["parent_task_id"])
+
+    # ───────────── the fix-later list ─────────────
+    def _carry_on_after(self, exc, step, step_id, step_ids, position, problems, results, work_log, task_id,
+                        kind):
+        """A step failed: record it on the fix-later list, skip the rest of its round, tell the AI to carry on."""
+        tasks = self.ctx.tasks
+        if tasks.get(task_id).status == TaskStatus.WAITING_FOR_APPROVAL:
+            tasks.transition(task_id, TaskStatus.RUNNING, reason="carrying on without that step")
+        problem = problems.add(step.description, step.tool, step.arguments, str(exc), kind, step_id, exc)
+        tasks.update_step(step_id, "failed", f"{exc} (problem #{problem.number}, on the fix-later list; the task "
+                                             "carried on)")
+        for later in step_ids[position + 1:]:
+            tasks.update_step(later, "skipped", "Not run: an earlier step in its round failed; the agent re-planned.")
+        tasks.log(task_id, "WARNING", "task.problem", f"Problem #{problem.number}: {exc}")
+        self.ctx.bus.publish("task.problem", task_id=task_id, number=problem.number, error=str(exc)[:300],
+                             attempts=problem.attempts)
+        results.append((step.description, self._failure_advice(problem, exc)))
+        work_log.append(f"✗ {step.description[:110]} (problem #{problem.number})")
+        return problem
+
+    @staticmethod
+    def _failure_advice(problem, exc) -> str:
+        """What the AI is told after a failed step: carry on, and how to treat this problem."""
+        head = f"FAILED (problem #{problem.number}"
+        head += f", tried {problem.attempts} times)" if problem.attempts > 1 else ")"
+        if problem.kind == DECLINED:
+            advice = ("The user said no (or did not answer). Do not do this, and do not reach the same result "
+                      "another way. Carry on with the rest of the job.")
+        elif problem.kind == BLOCKED:
+            advice = ("A safety rule refuses this and always will: never try it again. Use a different route that "
+                      "the rules allow, or carry on with the rest of the job.")
+        elif problem.attempts >= 2:
+            advice = ("It failed the same way again: do NOT try it now. Carry on with the other parts of the job; "
+                      "it is on the fix-later list and comes back at the end.")
+        else:
+            advice = ("The task carries on. Find the cause if it is quick to see; if your next work depends on this, "
+                      "try ONE different way now, otherwise carry on with the other parts of the job. It is on the "
+                      "fix-later list and comes back at the end.")
+        return f"{head}: {exc}\n{advice}"
+
+    @staticmethod
+    def _work_log(lines: list[str]) -> str:
+        """Every step so far, one line each, so a long job keeps track beyond the last few results."""
+        if len(lines) <= 12:
+            return ""
+        earlier = "\n".join(lines[:-12][-90:])[-4500:]
+        return f"\n\nWork done earlier in this task (oldest first; ✓ worked, ✗ failed):\n{earlier}"
+
+    @staticmethod
+    def _problem_tail(problems) -> str:
+        report = problems.report()
+        return f"\n\n{report}" if report else ""
+
+    STUCK_WAIT = 60.0
+    PLAN_RETRY_WAIT = 3.0
+
+    def _stuck_pause(self, task_id: int, in_a_row: int, exc, token) -> None:
+        """Many failures in a row: wait a minute (a pop-up may close, the screen may unlock, you may step in), tell
+        you, then carry on."""
+        self.ctx.tasks.log(task_id, "WARNING", "task.stuck", f"{in_a_row} steps in a row failed; waiting a minute "
+                                                             f"before carrying on. Last: {str(exc)[:200]}")
+        self.ctx.bus.publish("task.stuck", task_id=task_id, in_a_row=in_a_row, error=str(exc)[:300])
+        token.sleep(self.STUCK_WAIT)
+
     # ───────────── helpers for long, visible work ─────────────
     def _window_handles(self) -> set[int]:
         self._windows_at_start: set[int] = set()
@@ -706,18 +992,20 @@ class AgentEngine:
         """Ask for the next plan. If every AI service is busy, wait (checking each minute, up to AI_WAIT_MINUTES)
         and carry on from the same place, instead of failing a task that was going well."""
         waited = 0.0
+        limit = getattr(self, "_ai_wait", AI_WAIT_MINUTES)
         while True:
             try:
                 return planner.make_plan(task.instruction, token, history=results, round_no=round_no,
-                                         mode=task.mode, notes=notes, on_screen=task.on_screen, images=shots)
+                                         mode=task.mode, notes=notes, on_screen=task.on_screen, images=shots,
+                                         max_rounds=getattr(self, "_rounds", None))
             except TransientError as exc:
-                if waited >= AI_WAIT_MINUTES * 60:
+                if waited >= limit * 60:
                     raise
                 if waited == 0:
                     self.ctx.tasks.log(task.id, "WARNING", "task.waiting_for_ai",
-                                       f"The AI is busy; waiting up to {AI_WAIT_MINUTES} minutes and then carrying "
+                                       f"The AI is busy; waiting up to {limit} minutes and then carrying "
                                        f"on: {str(exc)[:200]}")
-                    self.ctx.bus.publish("task.waiting_for_ai", task_id=task.id, minutes=AI_WAIT_MINUTES)
+                    self.ctx.bus.publish("task.waiting_for_ai", task_id=task.id, minutes=limit)
                 token.sleep(60)
                 waited += 60
 

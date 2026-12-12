@@ -61,6 +61,11 @@ class ApprovalDenied(PermissionDenied):
     """The user said no (or did not answer). The agent must not try another way around it."""
 
 
+class ApprovalTimedOut(ApprovalDenied):
+    """Nobody answered in time. That action is skipped, and an unattended task carries on with the rest (3.0); an
+    explicit no still stops the task."""
+
+
 class TaskLimitReached(AgentError):
     """A task used up its time or step allowance; it stops instead of carrying on."""
     error_class = ErrorClass.FATAL

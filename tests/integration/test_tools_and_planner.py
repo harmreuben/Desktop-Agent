@@ -178,10 +178,10 @@ def test_plan_bad_arguments_are_repaired(home):
 
 
 def test_planner_gives_up_after_repairs(home):
-    llm = ScriptedLLM("nonsense", "still nonsense", "nope")
+    llm = ScriptedLLM("nonsense", "still nonsense", "nope", "no")
     with pytest.raises(VerificationFailed, match="could not produce a valid plan"):
         _planner(llm, home).make_plan("x")
-    assert len(llm.calls) == 3
+    assert len(llm.calls) == 4  # the first reply and three corrections
 
 
 def test_policy_object_resolves_roots(tmp_path):

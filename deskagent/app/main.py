@@ -26,8 +26,12 @@ def run_app(settings: Settings) -> int:
     app.setApplicationName(APP_NAME)
     if platform.system() == "Windows":
         app.setFont(QFont("Segoe UI", 10))
-    from deskagent.core.instance import InstanceLock
+    import os
 
+    from deskagent.core.instance import InstanceLock
+    from deskagent.maintenance.updater import wait_for_previous
+
+    wait_for_previous(os.environ.pop("DESKAGENT_RESTART_WAIT", None))  # restarting after an update: old one first
     lock = InstanceLock(settings.resolved_data_dir)
     if not lock.acquire():
         from PySide6.QtWidgets import QMessageBox
@@ -70,10 +74,37 @@ def run_app(settings: Settings) -> int:
     sessions = SessionManager(ctx, engine)
     sessions.start_timer()
     telegram = TelegramService(ctx, engine, sessions=sessions)
+    from PySide6.QtCore import QObject, Signal
+
+    from deskagent.maintenance import updater as update_module
+
+    class _Quitter(QObject):
+        quit_now = Signal()
+
+    quitter = _Quitter()
+    quitter.quit_now.connect(app.quit)  # the updater asks from its own thread; Qt quits on this one
+
+    def tell_approvers(text: str) -> None:
+        if telegram.bot is not None and telegram.running:
+            telegram.bot.notify_approvers(text)
+
+    updater = update_module.Updater(ctx, is_idle=engine.is_idle, quit_app=quitter.quit_now.emit,
+                                    notify=tell_approvers)
+    update_module.CURRENT = updater
+    telegram.updater = updater
     if telegram.enabled:
         telegram.start()  # problems are shown on the Telegram page
+    finished, failed = update_module.finish_update(
+        settings.resolved_data_dir, lambda: update_module.self_test(ctx, engine, desktop))
+    if failed is not None:  # the new version does not work here: go back to the one before (4.0)
+        tell_approvers(updater.roll_back(failed) + f"\nWhat failed: {finished}")
+    elif finished:
+        ctx.audit.record("update.done", actor="updater", source="system", details={"note": finished[:200]})
+        tell_approvers(finished)
+    updater.start()
 
     def shutdown() -> None:
+        updater.stop()
         telegram.stop()
         sessions.stop_timer()
         if monitor is not None:

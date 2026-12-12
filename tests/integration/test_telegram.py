@@ -234,9 +234,10 @@ def test_speed_command(bot, fake, ctx):
     assert fake.texts()[-1].startswith("Not done:")
 
 
-def test_voice_is_honestly_unsupported(bot, fake, ctx):
+def test_voice_needs_gemini_and_says_so(bot, fake, ctx):
+    fake.files["v1"] = b"OggS"
     bot.handle_update(message(voice={"file_id": "v1", "duration": 3}))
-    assert "not supported yet" in fake.texts()[-1] and ctx.tasks.list_tasks() == []
+    assert "need Google Gemini" in fake.texts()[-1] and ctx.tasks.list_tasks() == []  # 5.0: notes need Gemini
 
 
 # ───────────── files ─────────────

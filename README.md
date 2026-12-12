@@ -29,6 +29,33 @@ It installs Inno Setup with winget if it's missing. Add `-SkipTests` to build fa
 
 The rest of this README is about running DeskAgent from source.
 
+## What's new in 5.0.0
+
+See docs/RELEASE_5_0_0.md (it includes everything in 3.0.0 below).
+
+- **Never lose work**: an interrupted job carries on with the time that was left and its fix-later list; a locked
+  screen or an admin prompt pauses the job instead of failing it; updates can wait per PC, test themselves and go
+  back to the previous version if they fail.
+- **Both PCs in one Telegram group**: `/pcname pc2`, `/usehere`, then `/pc1 …` or `/pc2 …`; `/pcs` shows both.
+- **Scheduled jobs** (off until `/schedule on`), **voice notes** become tasks, **email from Gmail** after your yes.
+- **Lessons** from fixed problems are reused in later jobs; a **live job panel** on the Dashboard; **more Excel**
+  on screen (freeze, filter, sort, formats, tables, AutoSum, sheets).
+
+## What's new in 3.0.0
+
+See docs/RELEASE_3_0_0.md.
+
+- **A failed step no longer stops the job.** It goes on a numbered fix-later list, the task carries on with the
+  rest, and at the end the AI solves each listed problem another way. The report says what was fixed and what is
+  not solved (Telegram: `🟡 Task #N finished, 2 problem(s) not solved`). Your "no" to an approval still stops a task.
+- **Updates install themselves** from GitHub Releases on every PC, after a SHA-256 check and only when no task is
+  running (Settings → General → Updates from GitHub, Telegram `/update`). Publishing: push a tag `v3.0.1`.
+- **The whole PC**: any app by name (Start, taskbar, desktop icon), any file, any normal folder; deleting moves items
+  to the Recycle Bin after you approve. System folders, AppData, key folders, terminals and password managers stay
+  off-limits.
+- **Second-PC fixes**: the terminal now opens when DeskAgent runs from source, `python -m <your package>` runs,
+  VS Code can no longer reformat typed files, and windows come to the front more reliably.
+
 ## What's new in 1.8.6
 
 See docs/RELEASE_1_8_6.md.
@@ -126,6 +153,21 @@ See docs/RELEASE_1_8_0.md: time from your message is enforced, a safer updater, 
 
    To update to a new phase: unzip the new package over the same folder (your `.env`, `.venv`, `.git` and data are kept) and run the same command again.
 
+   **From 3.0 on, updates install themselves.** DeskAgent checks the newest GitHub release of
+   `harmreuben/Desktop-Agent` every few hours, checks its SHA-256 and installs it when no task is running, then
+   restarts. Settings → General → Updates from GitHub (or Telegram `/update`) shows and controls this.
+
+   **Publishing an update for every PC:** raise `__version__` in `deskagent/__init__.py` and `AppVersion` in
+   `packaging/deskagent.iss`, write `docs/RELEASE_x_y_z.md`, commit and push, then:
+
+   ```powershell
+   git tag v3.0.1
+   git push origin v3.0.1
+   ```
+
+   GitHub builds the installer and the release by itself (`.github/workflows/release.yml`). If GitHub Actions is not
+   available, run `scripts\publish_release.ps1` on this PC instead (needs the GitHub CLI: `winget install GitHub.cli`).
+
 3. (Optional) Put it under version control:
 
    ```powershell
@@ -170,15 +212,15 @@ Press **Ctrl+Alt+Shift+S** anywhere, or click the red **Emergency stop** button 
 
 | Action | Where |
 |---|---|
-| Read and list files | Anywhere in your user folder, **except** `AppData`, `.ssh` and DeskAgent's own data |
-| Create new files (text, Excel, Word, PowerPoint, PDF) | Only in the workspace folder (`Documents\DeskAgent` by default; change with `DESKAGENT_WORKSPACE_DIR`) |
+| Read and list files | Anywhere on the PC (3.0), **except** `AppData`, `.ssh` and other key folders, `C:\Windows\System32\config`, `ProgramData` and DeskAgent's own data |
+| Create and change files | Any normal folder on the PC (3.0); new work goes in `Documents\DeskAgent` unless you name another folder. Never in Windows or program folders. Replacing an existing file asks you first. (Setting `files.reach` = `home` brings back the 2.x rule: only the workspace.) |
 | Edit spreadsheets | Only copies in the workspace. Your own files are copied first and never changed; every edit is backed up in `Documents\DeskAgent\.backups` |
-| Use desktop apps (open, focus, type, click, read the screen) | Normal apps such as Notepad, Excel, Word, File Explorer and browsers |
+| Use desktop apps (open, focus, type, click, read the screen) | Any installed app, opened by name from an open window, its taskbar button, Start or its desktop icon (3.0) |
 | Never controlled | Terminals (cmd, PowerShell, Windows Terminal), Settings, Registry, Task Manager, Control Panel, password managers, the Run box, DeskAgent itself |
-| Coding projects (create, read, edit, run, test, commit) | Only inside your **coding folders**: `Documents\DeskAgent\projects` plus folders you add in Settings → General → Coding folders. Every edit is backed up in `Documents\DeskAgent\.backups\code`, and each verified change can be a Git checkpoint |
+| Coding projects (create, read, edit, run, test, commit) | Any normal folder on the PC (3.0), as well as your **coding folders** (`Documents\DeskAgent\projects` plus folders you add in Settings → General → Coding folders). Every edit is backed up in `Documents\DeskAgent\.backups\code`, and each verified change can be a Git checkpoint |
 | Commands in coding projects | python, pip (into the project's own `.venv` only), pytest, node, npm, npx (a short list of packages), and safe git subcommands. No shell, so `&&`, pipes and redirects do nothing. Time-limited; the whole process tree is killed on timeout or stop |
 | Never in coding | Reading or writing `.env`, keys and credential files; editing inside `.git`, `.venv` or `node_modules`; `git push/pull/reset/clean`; global installs; `python -c` |
-| Delete a file (to the Recycle Bin), replace an original, click Send/Pay/Delete/Submit in an app or website, submit a form, risky git commands (push, reset…) | **Only after you approve that one action** on the Approvals page or in Telegram. No answer within 10 minutes means no. Payments and security changes approved from Telegram also need your PIN. |
+| Delete files or folders (to the Recycle Bin, with `desktop.delete_files`, which names every item in the request), replace an original, click Send/Pay/Delete/Submit in an app or website, submit a form, risky git commands (push, reset…) | **Only after you approve that one action** on the Approvals page or in Telegram. No answer within 10 minutes means no. Payments and security changes approved from Telegram also need your PIN. |
 | Press Delete or Alt+F4, control terminals, system settings, password managers, DeskAgent or Telegram | Never. |
 
 **About code the agent runs:** a program in your project runs with your Windows permissions, like code you run yourself. Keep coding folders for projects you trust.
@@ -188,7 +230,7 @@ Press **Ctrl+Alt+Shift+S** anywhere, or click the red **Emergency stop** button 
 Give one instruction and DeskAgent carries it through without you typing commands:
 - **It finishes the job.** When it builds something runnable (an app, API or website), it creates the environment, installs what's needed, runs the tests, starts the app, and opens it in **your** browser, then tells you the address.
 - **Big jobs come in milestones.** "Build a shop like Shopify" won't be refused. The agent builds the first working milestone (tested and checkpointed), then queues the next one as a follow-up task, which starts by itself, and so on. Each milestone is reported in Chat and on Telegram. The limit is set under Settings → General → **Working on its own** (default 10 follow-ups).
-- **It recovers from mistakes.** If a step fails (a wrong file name, a failing test, a project that already exists), the agent sees the error and tries another way, up to 3 times per task. A task only counts as done if every failed step was redone successfully; giving up is reported as failed, never as done. If you say no to an approval or press Stop, it never tries to work around that.
+- **A failed step does not stop the job (3.0).** It goes on a numbered fix-later list and the task carries on with the rest; at the end (or in the last 15 % of a timed job) the AI solves each listed problem with a different approach and checks it. The report lists what was fixed and what is not solved, so nothing is hidden: a job with unsolved problems is reported as "finished, N problems not solved", and a job where nothing worked is reported as failed. After 8 failures in a row it waits a minute and tells you; after 24 in a row with nothing working it stops with the report. If you say no to an approval or press Stop, it stops and never works around that; an approval nobody answers skips only that one action.
 - **Stop any time** with the red button, `/stop`, or by cancelling the queued follow-up. Approvals still ask you first.
 
 ## Telegram: watching from your phone

@@ -158,6 +158,28 @@ class WindowsDesktop:
         owner = user32.GetWindow(handle, GW_OWNER)
         return int(owner) if owner else None
 
+    def screen_state(self) -> str:
+        """"ok", "locked" (lock screen, or Windows' secure desktop for an admin password) or "admin_prompt"."""
+        user32 = ctypes.windll.user32
+        desk = user32.OpenInputDesktop(0, False, 0x0100)  # DESKTOP_SWITCHDESKTOP
+        if not desk:
+            return "locked"  # the input desktop is Winlogon's: locked, or a secure admin prompt
+        try:
+            buffer = ctypes.create_unicode_buffer(64)
+            needed = ctypes.c_ulong(0)
+            if user32.GetUserObjectInformationW(desk, 2, buffer, ctypes.sizeof(buffer), ctypes.byref(needed)):
+                if buffer.value.lower() != "default":
+                    return "locked"
+        finally:
+            user32.CloseDesktop(desk)
+        front = self.active_window()
+        process = front.process.lower() if front is not None else ""
+        if process in ("lockapp.exe", "logonui.exe"):
+            return "locked"
+        if process == "consent.exe":
+            return "admin_prompt"
+        return "ok"
+
     def active_window(self) -> WindowInfo | None:
         handle = int(ctypes.windll.user32.GetForegroundWindow() or 0)
         if not handle:
@@ -168,10 +190,53 @@ class WindowsDesktop:
             return None
 
     def focus(self, handle: int) -> None:
+        """Bring a window to the front. Windows refuses SetForegroundWindow to a program that did not get the last
+        input, which is what made "Could not bring … to the front" repeat on the second PC (task #9). So, in turn:
+        the usual UI Automation way; joining the input of the window in front (AttachThreadInput), which lifts that
+        rule; and minimising then restoring the window, which Windows always lets come to the front."""
+        user32 = ctypes.windll.user32
         if self._state(handle) == "minimized":
-            ctypes.windll.user32.ShowWindow(handle, SW_RESTORE)
+            user32.ShowWindow(handle, SW_RESTORE)
             time.sleep(0.2)
-        self._wrapper(handle).set_focus()
+        try:
+            self._wrapper(handle).set_focus()
+        except Exception:  # noqa: BLE001 - the next ways are tried below
+            pass
+        time.sleep(0.15)
+        if int(user32.GetForegroundWindow() or 0) == handle:
+            return
+        try:
+            self._join_input_and_focus(handle)
+        except Exception:  # noqa: BLE001
+            pass
+        if int(user32.GetForegroundWindow() or 0) == handle:
+            return
+        was_maximized = self._state(handle) == "maximized"
+        user32.ShowWindow(handle, SW_MINIMIZE)
+        time.sleep(0.25)
+        user32.ShowWindow(handle, SW_MAXIMIZE if was_maximized else SW_RESTORE)
+        time.sleep(0.25)
+        user32.SetForegroundWindow(handle)
+        time.sleep(0.1)
+
+    @staticmethod
+    def _join_input_and_focus(handle: int) -> None:
+        user32, kernel32 = ctypes.windll.user32, ctypes.windll.kernel32
+        front = user32.GetForegroundWindow()
+        mine = kernel32.GetCurrentThreadId()
+        theirs = user32.GetWindowThreadProcessId(front, None) if front else 0
+        target = user32.GetWindowThreadProcessId(handle, None)
+        joined = [t for t in {theirs, target} if t and t != mine]
+        for thread in joined:
+            user32.AttachThreadInput(mine, thread, True)
+        try:
+            user32.AllowSetForegroundWindow(-1)  # ASFW_ANY
+            user32.BringWindowToTop(handle)
+            user32.SetForegroundWindow(handle)
+            user32.SetActiveWindow(handle)
+        finally:
+            for thread in joined:
+                user32.AttachThreadInput(mine, thread, False)
         time.sleep(0.15)
 
     def set_state(self, handle: int, state: WindowState) -> None:

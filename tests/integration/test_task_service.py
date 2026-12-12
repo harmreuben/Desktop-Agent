@@ -151,4 +151,6 @@ def test_interrupted_task_shows_done_and_left_and_can_continue(ctx):
     assert "Finished: Open Excel" in summary and "Type the data" in summary
     new = ctx.tasks.continue_interrupted(task.id)
     assert ctx.tasks.get(task.id).status == TaskStatus.CANCELLED and ctx.tasks.interrupted() == []
-    assert "Already done (check, do not redo): Open Excel" in new.instruction and new.status == TaskStatus.QUEUED
+    # 4.0: the original request and the work already done go with it (without a saved place, the finished steps)
+    assert "Work already done (✓ worked, ✗ failed):\n✓ Open Excel" in new.instruction
+    assert "The original request:" in new.instruction and new.status == TaskStatus.QUEUED

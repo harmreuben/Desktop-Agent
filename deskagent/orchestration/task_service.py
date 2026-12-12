@@ -228,12 +228,17 @@ class TaskService:
                 current = row["parent_task_id"] if row else None
         return list(reversed(ids))
 
-    def complete(self, task_id: int, result_summary: str, actor: str = "engine") -> TaskRecord:
-        """Mark completed ONLY if the task has steps and every one was verified."""
+    def complete(self, task_id: int, result_summary: str, actor: str = "engine",
+                 reported_failures: set[int] | None = None) -> TaskRecord:
+        """Mark completed ONLY if the task has steps and every one was verified, or failed and is listed in the
+        report (3.0: a task carries on past a failed step and reports it as not solved; ``reported_failures`` are
+        those steps' ids, and only a step that really failed can be excused this way)."""
         steps = self.steps(task_id)
         if not steps:
             raise VerificationFailed("A task with no recorded steps cannot be verified as complete.")
-        unfinished = [s["step_index"] for s in steps if s["status"] not in _DONE_STEP_STATES]
+        excused = reported_failures or set()
+        unfinished = [s["step_index"] for s in steps if s["status"] not in _DONE_STEP_STATES
+                      and not (s["status"] == "failed" and s["id"] in excused)]
         if unfinished:
             raise VerificationFailed(
                 f"Cannot complete task {task_id}: steps {unfinished} are not verified as done."
@@ -302,19 +307,19 @@ class TaskService:
         text += "\nNot finished: " + ("; ".join(left[:8]) if left else "nothing recorded")
         return text
 
-    def continue_interrupted(self, task_id: int, actor: str = "user") -> TaskRecord:
+    def continue_interrupted(self, task_id: int, actor: str = "user", resume: dict | None = None) -> TaskRecord:
         """Start a new task that picks up where the interrupted one stopped (nothing is repeated blindly: the AI
-        is told what was already done and must check before redoing anything)."""
+        is told what was already done and must check before redoing anything). With ``resume`` (4.0: saved while
+        the task worked) it gets only the time that was left, the whole work log and the fix-later list."""
+        from deskagent.orchestration.resume import continuation
+
         old = self.get(task_id)
         steps = self.steps(task_id)
         done = [s["description"] for s in steps if s["status"] == "succeeded"]
-        instruction = (f"Continue this task that was interrupted when DeskAgent closed: {old.instruction}\n"
-                       f"Already done (check, do not redo): {'; '.join(done) if done else 'nothing'}.\n"
-                       "Look at the current state first, then finish what is left. Never repeat a step that "
-                       "sends, pays, deletes or submits anything.")
+        instruction = continuation(old.instruction, resume, done)
         with self._db.connection() as conn:
             row = conn.execute("SELECT telegram_user_ref FROM tasks WHERE id = ?", (task_id,)).fetchone()
-        new = self.create_task(instruction[:4000], old.source, title=f"Continue #{old.id}: {old.title}"[:200],
+        new = self.create_task(instruction[:12000], old.source, title=f"Continue #{old.id}: {old.title}"[:200],
                                mode=old.mode, telegram_user_ref=row["telegram_user_ref"] if row else None,
                                on_screen=old.on_screen, parent_task_id=old.id)
         self.transition(task_id, TaskStatus.CANCELLED, actor=actor, reason=f"continued as task #{new.id}")

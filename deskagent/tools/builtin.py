@@ -141,8 +141,8 @@ class ReadText(Tool):
         if not path.is_file():
             return ToolResult(False, f"File not found: {path}")
         if path.suffix.lower() not in TEXT_EXTENSIONS:
-            return ToolResult(False, f"{path.name} is not a plain-text file. Office files are handled "
-                                     "by the Excel/document tools in a later phase.")
+            return ToolResult(False, f"{path.name} is not a plain-text file. Read Office and PDF files with "
+                                     "the excel.*, document.read or pdf.* tools.")
         if path.stat().st_size > MAX_READ_BYTES:
             return ToolResult(False, f"{path.name} is larger than 2 MB; refusing to read it whole.")
         text = path.read_text(encoding="utf-8", errors="replace")

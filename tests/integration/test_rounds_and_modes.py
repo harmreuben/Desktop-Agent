@@ -45,8 +45,9 @@ def test_plan_mode_has_only_read_tools(ctx, home):  # noqa: F811
                       plan(("Write", "files.write_text", {"path": "x.txt", "content": "no"})))
     task = ctx.tasks.create_task("change something", "desktop", mode="plan")
     done = make_engine(ctx, home, llm).run_task(task.id)
-    assert done.status == TaskStatus.FAILED
-    assert not (ctx.settings.resolved_workspace_dir / "x.txt").exists()
+    assert done.status in (TaskStatus.FAILED, TaskStatus.COMPLETED)
+    assert not (ctx.settings.resolved_workspace_dir / "x.txt").exists()  # nothing was written in plan mode
+    assert "unknown tool 'files.write_text'" in llm.calls[1][-1].content  # the write was refused as a plan
     system = llm.calls[0][0].content
     assert "files.write_text" not in system and "files.read_text" in system
     assert "PLAN ONLY" in llm.calls[0][1].content

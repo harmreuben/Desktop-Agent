@@ -5,7 +5,9 @@ from __future__ import annotations
 import platform
 from collections.abc import Callable
 
-from PySide6.QtWidgets import QGridLayout, QLabel, QPushButton, QVBoxLayout, QWidget
+import time
+
+from PySide6.QtWidgets import QGridLayout, QLabel, QListWidget, QProgressBar, QPushButton, QVBoxLayout, QWidget
 
 from deskagent.app.widgets import Card, StatusLabel, fill_table, make_table, page_header
 from deskagent.bootstrap import AppContext
@@ -30,6 +32,25 @@ class DashboardPage(QWidget):
         root.setContentsMargins(28, 24, 28, 24)
         root.setSpacing(14)
         root.addWidget(page_header("Dashboard", "What DeskAgent is doing and how it is configured."))
+
+        # 3.1: the job in progress, live
+        job = Card("Current job")
+        self.job_title = QLabel("Nothing running")
+        self.job_title.setObjectName("bigValue")
+        self.job_title.setWordWrap(True)
+        self.job_progress = QProgressBar()
+        self.job_progress.setRange(0, 100)
+        self.job_progress.setTextVisible(True)
+        self.job_time = QLabel()
+        self.job_time.setObjectName("muted")
+        self.job_steps = QListWidget()
+        self.job_steps.setMaximumHeight(170)
+        self.job_problems = QLabel()
+        self.job_problems.setObjectName("muted")
+        self.job_problems.setWordWrap(True)
+        for widget in (self.job_title, self.job_progress, self.job_time, self.job_steps, self.job_problems):
+            job.body.addWidget(widget)
+        root.addWidget(job)
 
         grid = QGridLayout()
         grid.setSpacing(14)
@@ -91,7 +112,7 @@ class DashboardPage(QWidget):
         self.tg_users = QLabel()
         self.tg_users.setObjectName("bigValue")
         self.tg_token = StatusLabel()
-        self.tg_gateway = StatusLabel("Bot connection is added in Phase 8", "neutral")
+        self.tg_gateway = StatusLabel("The connection itself is shown on the Telegram page", "neutral")
         open_tg = QPushButton("Telegram settings")
         open_tg.clicked.connect(lambda: navigate("telegram"))
         tg.body.addWidget(self.tg_users)
@@ -146,7 +167,8 @@ class DashboardPage(QWidget):
                 "success")
         else:
             self.agent_status.set_status("Engine stopped", "danger" if self.engine else "neutral")
-        self.session_status.set_status("No work session (scheduling is added in Phase 9)", "neutral")
+        self.session_status.set_status("Work sessions and breaks: see the Sessions page", "neutral")
+        self._refresh_job()
 
         self.task_counts.setText(f"{counts.get('queued', 0)} queued · {active} active")
         self.task_detail.setText(
@@ -190,3 +212,41 @@ class DashboardPage(QWidget):
                    [[t.id, t.title, t.status.value.replace("_", " "), t.source, t.created_at[:19]]
                     for t in tasks],
                    [t.id for t in tasks])
+
+    def _refresh_job(self) -> None:
+        """The current job: its progress (for a job with a time set), its latest steps and its fix-later list."""
+        engine = self.engine
+        task_id = getattr(engine, "current_task", None) if engine is not None else None
+        if not task_id:
+            self.job_title.setText("Nothing running")
+            self.job_progress.hide()
+            self.job_time.setText("")
+            self.job_steps.clear()
+            self.job_problems.setText("")
+            return
+        try:
+            task = self.ctx.tasks.get(task_id)
+            steps = self.ctx.tasks.steps(task_id)[-12:]
+        except Exception:  # noqa: BLE001 - the panel must never break the dashboard
+            return
+        self.job_title.setText(f"Task #{task.id}: {task.title}")
+        started, asked = getattr(engine, "job_started", None), getattr(engine, "job_asked", None)
+        used = (time.monotonic() - started) / 60 if started else 0.0
+        if asked:
+            self.job_progress.show()
+            self.job_progress.setValue(int(min(100, used / asked * 100)))
+            self.job_time.setText(f"{used:.0f} of {asked:g} minutes · about {max(0.0, asked - used):.0f} left")
+        else:
+            self.job_progress.hide()
+            self.job_time.setText(f"{used:.0f} minutes so far" if started else "")
+        marks = {"succeeded": "✓", "failed": "✗", "running": "…", "skipped": "–", "pending": "·",
+                 "waiting_for_approval": "?"}
+        self.job_steps.clear()
+        for step in steps:
+            self.job_steps.addItem(f"{marks.get(step['status'], '·')} {step['description']}")
+        if steps:
+            self.job_steps.scrollToBottom()
+        problems = getattr(engine, "_problems", None)
+        open_items = problems.open_items() if problems is not None else []
+        self.job_problems.setText("Fix-later list: " + "; ".join(f"#{p.number} {p.step[:60]}" for p in open_items[:6])
+                                  if open_items else "Fix-later list: empty")

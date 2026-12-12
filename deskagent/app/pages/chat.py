@@ -45,9 +45,9 @@ class ChatPage(QWidget):
         root.setContentsMargins(28, 24, 28, 24)
         root.setSpacing(12)
         root.addWidget(page_header(
-            "Chat", "Tell DeskAgent what to do. It plans the steps, carries them out, checks each one "
-                    "and reports back. Right now it can read and list files in your user folder and "
-                    "create new text files in its workspace; more tools arrive in later phases."))
+            "Chat", "Tell DeskAgent what to do. It plans the steps, carries them out on screen, checks each one "
+                    "and reports back. If a step fails it carries on with the rest and comes back to it at the "
+                    "end. Risky actions (replacing or deleting files, sending, paying) ask you first."))
         self.notice = StatusLabel()
         root.addWidget(self.notice)
 
@@ -164,7 +164,8 @@ class ChatPage(QWidget):
             extra = "" if p["status"] == "succeeded" else f": {p.get('observation', '')[:200]}"
             self._progress(f"{mark} {p.get('description', '')}{extra}")
         elif event.topic == "task.result":
-            colour = "" if p.get("ok") else ' style="color:#e5534b"'
+            colour = (' style="color:#e5534b"' if not p.get("ok")
+                      else ' style="color:#d29922"' if p.get("problems") else "")  # amber: finished with problems
             self._append(f"<p{colour}><b>DeskAgent</b><br>{_text(p.get('summary', ''))}</p>")
             self.active.discard(task_id)
             self.stop_btn.setEnabled(bool(self.active))

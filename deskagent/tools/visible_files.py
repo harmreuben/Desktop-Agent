@@ -30,7 +30,8 @@ CODE_SUFFIXES = frozenset({".py", ".js", ".ts", ".jsx", ".tsx", ".html", ".htm",
 
 
 def writable_path(ctx: ToolContext, raw: str) -> Path:
-    """Where a visible write may go: an approved coding folder or the DeskAgent workspace."""
+    """Where a visible write may go: any normal folder on the PC (system folders, AppData, secret files and tool
+    folders such as .git are refused), or only the approved folders when files.reach is "home"."""
     target = Path(raw).expanduser()
     if not target.is_absolute():
         target = _relative_target(ctx, raw)
@@ -49,6 +50,10 @@ def writable_path(ctx: ToolContext, raw: str) -> Path:
             raise
         except Exception:  # noqa: BLE001
             pass
+    from deskagent.coding.roots import NO_WRITE_DIRS, is_secret_file
+
+    if is_secret_file(target) or {part.lower() for part in target.parts[:-1]} & (NO_WRITE_DIRS - {"env"}):
+        raise PermissionDenied(f"{target} is a protected location (secrets, .git, .venv, node_modules…).")
     return ctx.policy.check_write(target)
 
 
@@ -562,6 +567,9 @@ VISIBLE_FILE_TOOLS = (MakeFolder, WriteFileOnScreen, TypeTable, SaveAs)
 
 
 def register_visible_file_tools(registry: ToolRegistry) -> ToolRegistry:
-    for tool_class in VISIBLE_FILE_TOOLS:
+    from deskagent.tools.visible_delete import DeleteFiles
+    from deskagent.tools.visible_email import SendEmail
+
+    for tool_class in (*VISIBLE_FILE_TOOLS, DeleteFiles, SendEmail):
         registry.register(tool_class())
     return registry

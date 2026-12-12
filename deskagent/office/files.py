@@ -43,8 +43,8 @@ def new_output(policy: FileAccessPolicy, workspace: Path, raw: str, kinds: set[s
     if path.suffix.lower() not in kinds:
         raise EnvironmentProblem(f"Output must end with one of: {', '.join(sorted(kinds))}")
     if path.exists():
-        raise PermissionDenied(f"{path.name} already exists. Choose a new name (overwriting needs your "
-                               "approval, which arrives in a later phase).")
+        raise PermissionDenied(f"{path.name} already exists. Choose a new name; these tools never replace a "
+                               "file.")
     path.parent.mkdir(parents=True, exist_ok=True)
     return path
 

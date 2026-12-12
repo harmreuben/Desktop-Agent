@@ -51,6 +51,11 @@ class FakeDesktop:
     def active_window(self):
         return self._info(self.active) if self.active in self.windows else None
 
+    screen = "ok"  # tests set "locked" or "admin_prompt"
+
+    def screen_state(self):
+        return self.screen
+
     def owner_of(self, handle):
         return self.windows.get(handle, {}).get("owner")
 

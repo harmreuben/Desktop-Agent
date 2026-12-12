@@ -316,18 +316,29 @@ class ListControls(Tool):
 
 
 class OpenAppArgs(ToolArgs):
-    app: str = Field(description=f"One of: {', '.join(APPS)}; or a folder path to open in File Explorer.")
+    app: str = Field(description="Any app's name as shown in Start (e.g. excel, vs code, Loggy3, Zoom), or a folder "
+                                 "path to open in File Explorer.")
 
 
 class OpenApp(Tool):
     name = "desktop.open_app"
     risk = "write"
-    description = "Open an application (Notepad, Excel, Word, File Explorer, ...) or open a folder in File Explorer."
+    description = ("Open ANY installed application by its name as shown in Start (Excel, Loggy3, Spotify, Zoom…): "
+                   "an open window of it is brought to the front, otherwise its taskbar button, Start or its desktop "
+                   "icon is used. Or give a folder path to open it in File Explorer.")
     Args = OpenAppArgs
 
     def run(self, args: OpenAppArgs, ctx: ToolContext) -> ToolResult:
         desktop = _desktop(ctx)
         key = APP_ALIASES.get(args.app.strip().lower(), args.app.strip().lower())
+        raw = args.app.strip()
+        looks_like_path = "/" in raw or "\\" in raw or (len(raw) > 1 and raw[1] == ":") or raw.startswith("~")
+        if key not in APPS and not looks_like_path and not resolve_user_path(raw, ctx.home).is_dir():
+            from deskagent.tools.visible_apps import open_any_app
+
+            window, how = open_any_app(ctx, raw)  # 3.0: any app, not only the ones DeskAgent knows by name
+            return ToolResult(True, f"Opened {raw} ({how}): {window.describe()}",
+                              {"handle": window.handle, "title": window.title, "new": True, "ready": True})
         if key in APPS:
             target, keywords = APPS[key]
             label = key
@@ -375,7 +386,12 @@ class OpenApp(Tool):
         return result.ok and any(w.handle == result.data["handle"] for w in _desktop(ctx).list_windows())
 
 
-OPENABLE = {".xlsx", ".xlsm", ".xls", ".csv", ".docx", ".doc", ".pptx", ".pdf", ".txt", ".md", ".png", ".jpg"}
+# 3.0: any file opens in its usual program, except files that RUN something when double-clicked. Apps are opened
+# with desktop.open_app (Start, taskbar, desktop), never by running a program file.
+RUNNABLE = frozenset({".exe", ".com", ".bat", ".cmd", ".ps1", ".psm1", ".psd1", ".vbs", ".vbe", ".js", ".jse",
+                      ".wsf", ".wsh", ".msi", ".msp", ".mst", ".scr", ".pif", ".hta", ".cpl", ".reg", ".lnk", ".url",
+                      ".jar", ".py", ".pyw", ".pyz", ".sh", ".appref-ms", ".msc", ".application", ".gadget", ".inf",
+                      ".scf", ".dll", ".sys", ".drv", ".ocx", ".appx", ".msix", ".appxbundle", ".msixbundle"})
 
 
 class OpenFileArgs(ToolArgs):
@@ -385,7 +401,8 @@ class OpenFileArgs(ToolArgs):
 class OpenFile(Tool):
     name = "desktop.open_file"
     risk = "write"
-    description = "Open a document (Excel, Word, PowerPoint, PDF, text, image) in its usual program so the user can see it."
+    description = ("Open any file (document, spreadsheet, PDF, picture, video, web page…) in its usual program so "
+                   "the user can see it. Files that run a program (.exe, .bat, .py…) are not opened this way.")
     Args = OpenFileArgs
 
     def run(self, args: OpenFileArgs, ctx: ToolContext) -> ToolResult:
@@ -393,9 +410,9 @@ class OpenFile(Tool):
         path = ctx.policy.check_read(resolve_user_path(args.path, ctx.home))
         if not path.is_file():
             raise EnvironmentProblem(f"File not found: {path}")
-        if path.suffix.lower() not in OPENABLE:
-            raise PermissionDenied(f"DeskAgent only opens documents ({', '.join(sorted(OPENABLE))}), "
-                                   "never programs or scripts.")
+        if path.suffix.lower() in RUNNABLE or not path.suffix:
+            raise PermissionDenied(f"{path.name} would run a program, so it is not opened this way. Open apps with "
+                                   "desktop.open_app; scripts run with code.run.")
         if ctx.visible_pointer:  # Screen mode: File Explorer, double-click the file
             from deskagent.tools import visible_open
 
@@ -447,6 +464,30 @@ class FocusWindow(Tool):
     def verify(self, args, result, ctx) -> bool:
         active = _desktop(ctx).active_window()
         return result.ok and active is not None and active.handle == result.data["handle"]
+
+
+class TaskbarArgs(ToolArgs):
+    name: str = Field(description="The app's name as on its taskbar button, e.g. Loggy3 or Visual Studio Code")
+
+
+class ClickTaskbar(Tool):
+    name = "desktop.click_taskbar"
+    risk = "write"
+    description = ("Click an app's button on the Windows taskbar, like a person: a pinned app starts, a running one "
+                   "comes to the front (also apps whose window is not listed). Terminals and system tools are refused.")
+    Args = TaskbarArgs
+
+    def run(self, args: TaskbarArgs, ctx: ToolContext) -> ToolResult:
+        from deskagent.tools.visible_apps import click_taskbar_button, taskbar_buttons
+
+        window = click_taskbar_button(ctx, args.name)
+        if window is None:
+            _bar, buttons = taskbar_buttons(ctx)
+            names = ", ".join(sorted({c.name for c, _n in buttons})[:20]) or "none found"
+            return ToolResult(False, f"No taskbar button for “{args.name}” brought up a window. Taskbar buttons: "
+                                     f"{names}.")
+        return ToolResult(True, f"Clicked {args.name} on the taskbar: {window.describe()} is in front.",
+                          {"handle": window.handle, "title": window.title})
 
 
 class WindowStateArgs(ToolArgs):
@@ -754,7 +795,8 @@ class Scroll(Tool):
                                 f"{'yes' if changed else 'no (already at the end?)'}.", {"changed": changed})
 
 
-DESKTOP_TOOLS = (CloseWindow, ListWindows, Screenshot, ReadScreen, ListControls, OpenApp, OpenFile, FocusWindow, SetWindowState,
+DESKTOP_TOOLS = (CloseWindow, ListWindows, Screenshot, ReadScreen, ListControls, OpenApp, OpenFile, FocusWindow,
+                 ClickTaskbar, SetWindowState,
                  ClickControl, TypeText, PressKeys, ClickAt, Scroll)
 
 

@@ -29,7 +29,10 @@ def ask_about_interrupted(ctx: AppContext, parent: QWidget | None, engine=None, 
             clicked = box.clickedButton()
             choice = "continue" if clicked is go else "discard" if clicked is drop else "later"
         if choice == "continue":
-            ctx.tasks.continue_interrupted(task.id, actor="desktop")
+            from deskagent.orchestration import resume
+
+            ctx.tasks.continue_interrupted(task.id, actor="desktop",
+                                           resume=resume.load(ctx.settings.resolved_data_dir, task.id))
             if engine is not None and hasattr(engine, "wake"):
                 engine.wake()
         elif choice == "discard":

@@ -38,12 +38,26 @@ def _tasks(ctx: AppContext) -> list[dict]:
     rows = []
     for task in ctx.tasks.list_tasks(limit=TASKS):
         steps = [{"step": s["description"], "tool": s.get("tool_name") or s.get("tool"), "status": s["status"],
+                  "arguments": (s.get("arguments_json") or "")[:240], "time": s.get("started_at"),
                   "observation": (s.get("observation") or "")[:400]} for s in ctx.tasks.steps(task.id)]
+        if len(steps) > 100:  # a long job: its start and its end, where problems usually show
+            steps = steps[:20] + [{"step": f"… {len(steps) - 100} steps left out …"}] + steps[-80:]
+        events = [{"at": log.get("created_at"), "event": log.get("event"), "message": (log.get("message") or "")[:300]}
+                  for log in ctx.tasks.logs(task.id, limit=5000)[-60:] if log.get("event") not in ("task.replan",)]
         rows.append({"id": task.id, "status": task.status.value, "on_screen": task.on_screen,
-                     "instruction": task.instruction[:400], "result": (task.result_summary or "")[:600],
-                     "error": (task.error_message or "")[:600], "created": task.created_at,
-                     "finished": task.finished_at, "steps": steps[:60]})
+                     "instruction": task.instruction[:1500], "result": (task.result_summary or "")[:1500],
+                     "error": (task.error_message or "")[:1000], "created": task.created_at,
+                     "finished": task.finished_at, "steps": steps, "events": events})
     return rows
+
+
+def _terminal_python() -> str:
+    try:
+        from deskagent.coding.runner import show_run_prefix
+
+        return Path(show_run_prefix()[0]).name
+    except Exception:  # noqa: BLE001
+        return "?"
 
 
 def _log_tail(ctx: AppContext) -> str:
@@ -76,6 +90,13 @@ def build_report(ctx: AppContext, engine=None) -> Path:
                    "paused": bool(getattr(engine, "paused", False)),
                    "pause_reason": getattr(engine, "pause_reason", None),
                    "emergency_stopped": bool(getattr(engine, "emergency_stopped", False))} if engine else None,
+        "files_reach": ctx.preferences.get("files.reach", "machine"),
+        "updates": {"repo": ctx.preferences.get("update.repo", "harmreuben/Desktop-Agent"),
+                    "check": ctx.preferences.get("update.check", True),
+                    "auto_install": ctx.preferences.get("update.auto_install", True),
+                    "last_check": ctx.preferences.get("update.last_check"),
+                    "kind": "installer" if getattr(sys, "frozen", False) else "source",
+                    "python_for_terminal": _terminal_python()},
     }
     folder = Path(ctx.settings.resolved_data_dir) / "diagnostics"
     folder.mkdir(parents=True, exist_ok=True)

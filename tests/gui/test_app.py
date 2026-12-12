@@ -380,7 +380,8 @@ def test_chat_ignores_other_tasks_and_warns_without_provider(qapp, ctx, tmp_path
 def test_chat_shows_failure_in_red(qapp, ctx, tmp_path):
     from deskagent.app.pages.chat import ChatPage
 
-    page = ChatPage(ctx, _engine(ctx, tmp_path, "no json here", "still none", "nope"))
+    page = ChatPage(ctx, _engine(ctx, tmp_path, *["no json here"] * 20))  # every reply unusable
+    page.engine.PLAN_RETRY_WAIT = 0
     page.input.setPlainText("do something")
     page.send()
     page.engine.run_task(next(iter(page.my_tasks)))

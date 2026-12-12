@@ -44,6 +44,7 @@ def _anthropic_message(m) -> dict:
 
 def _gemini_parts(m) -> list[dict]:
     parts: list[dict] = [{"inline_data": {"mime_type": "image/jpeg", "data": _b64(img)}} for img in m.images]
+    parts += [{"inline_data": {"mime_type": mime, "data": _b64(sound)}} for sound, mime in getattr(m, "audio", ())]
     parts.append({"text": m.content})
     return parts
 

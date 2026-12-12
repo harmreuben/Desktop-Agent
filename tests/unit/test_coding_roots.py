@@ -20,7 +20,7 @@ class Prefs(dict):
 def roots(tmp_path):
     home = tmp_path / "home"
     (home / "Documents").mkdir(parents=True)
-    return CodeRoots(Prefs(), tmp_path / "ws", tmp_path / "data", home)
+    return CodeRoots(Prefs(), tmp_path / "ws", tmp_path / "data", home, anywhere=False)  # the approved-folders rules
 
 
 @pytest.fixture
@@ -137,3 +137,15 @@ def test_folder_named_appdata_outside_home_is_fine(tmp_path):
     private.mkdir(parents=True)
     with pytest.raises(PermissionDenied):
         roots.add(private)
+
+
+def test_any_normal_folder_can_be_a_project_when_reach_is_the_whole_pc(tmp_path):
+    home = tmp_path / "home"
+    (home / "Documents" / "loggy 3").mkdir(parents=True)
+    (home / "AppData" / "Local" / "app").mkdir(parents=True)
+    roots = CodeRoots(Prefs({"files.reach": "machine"}), tmp_path / "ws", tmp_path / "data", home)
+    assert roots.project(str(home / "Documents" / "loggy 3")) == (home / "Documents" / "loggy 3").resolve()
+    with pytest.raises(PermissionDenied):
+        roots.project(str(home / "AppData" / "Local" / "app"))  # app data stays off-limits
+    with pytest.raises(PermissionDenied):
+        roots.project(str(home))  # the home folder itself is too broad

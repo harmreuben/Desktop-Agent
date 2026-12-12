@@ -23,6 +23,7 @@ class ChatMessage:
     role: Role
     content: str
     images: tuple[bytes, ...] = ()   # JPEG screenshots the model should look at (user messages only)
+    audio: tuple[tuple[bytes, str], ...] = ()  # (sound, mime type): a voice note to transcribe (Gemini only)
 
 
 @dataclass(frozen=True)

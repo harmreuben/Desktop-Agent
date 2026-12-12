@@ -18,6 +18,7 @@ class TelegramService:
         self.sessions = sessions
         self.transport = transport
         self.bot: TelegramBot | None = None
+        self.updater = None  # the app's self-updater, for /update
         self.problem: str | None = None
         self._lock = threading.Lock()
 
@@ -46,6 +47,7 @@ class TelegramService:
             try:
                 self.bot = bot_from_context(self.ctx, self.engine, transport=self.transport)
                 self.bot.sessions = self.sessions
+                self.bot.updater = getattr(self, "updater", None)
             except AgentError as exc:
                 self.problem = str(exc)
                 self.ctx.bus.publish("telegram.status", status=self.status())
