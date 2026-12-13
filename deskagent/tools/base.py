@@ -48,6 +48,7 @@ class ToolContext:
     deadline: float | None = None                # time.monotonic() by which the job should be done (asked time)
     made_files: set | None = None                # files this task created (it may retype them without asking)
     launched: dict | None = None                 # windows this task opened itself: handle -> process (to close at the end)
+    vision: Any = None                           # callable(jpeg, question) -> answer text, when the AI sees pictures (7.0)
 
 
 @dataclass(frozen=True)

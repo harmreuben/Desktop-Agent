@@ -27,6 +27,7 @@ CODE_SUFFIXES = frozenset({".py", ".js", ".ts", ".jsx", ".tsx", ".html", ".htm",
                            ".toml", ".yml", ".yaml", ".sql", ".sh", ".ps1", ".bat", ".java", ".c", ".cpp", ".h",
                            ".cs", ".go", ".rs", ".php", ".rb", ".kt", ".swift", ".vue", ".svelte", ".env.example",
                            ".ini", ".cfg", ".xml", ".txt"})
+VSCODE_ONLY = CODE_SUFFIXES - {".txt", ".ini", ".cfg", ".csv"}  # never typed in Notepad, even when it is asked for
 
 
 def writable_path(ctx: ToolContext, raw: str) -> Path:
@@ -87,19 +88,23 @@ def _new_window(ctx: ToolContext, before: set[int], process: str) -> WindowInfo 
                                         if w.handle not in before and w.process.lower() == process), None))
 
 
-def _dialog(ctx: ToolContext, owner: WindowInfo, words: tuple[str, ...], steps: int = 20) -> WindowInfo | None:
+def _dialog(ctx: ToolContext, owner: WindowInfo, words: tuple[str, ...], steps: int = 20,
+            strict: bool = False, not_these: tuple[int, ...] = ()) -> WindowInfo | None:
     """The box the app just opened: a window of the same app whose title has one of ``words``, or else
-    whatever new window of that app is now in front."""
+    whatever new window of that app is now in front. ``strict``: only a title with one of the words counts (the
+    replace question: the Save As box itself in front is NOT it; task #82 answered the wrong box and the old README
+    stayed on disk)."""
     desktop = _desktop(ctx)
     process = owner.process.lower()
 
     def find():
         for w in desktop.list_windows():
-            if w.process.lower() == process and w.handle != owner.handle \
+            if w.process.lower() == process and w.handle != owner.handle and w.handle not in not_these \
                     and any(x in w.title.lower() for x in words):
                 return w
         active = desktop.active_window()
-        if active is not None and active.handle != owner.handle and active.process.lower() == process:
+        if active is not None and active.handle != owner.handle and active.process.lower() == process \
+                and active.handle not in not_these and (not strict or any(x in active.title.lower() for x in words)):
             return active
         return None
 
@@ -167,14 +172,51 @@ def type_into_save_box(ctx: ToolContext, owner: WindowInfo, target: Path, open_k
     box = activate(ctx, box)
     press_into(ctx, box, ["ctrl", "a"])
     type_into(ctx, box, f'"{target}"')  # quotes keep the exact name and extension
+    before = _stamp(target) if overwrite else None
     press_into(ctx, box, ["enter"])
     if overwrite:
-        confirm = _dialog(ctx, owner, ("confirm", "replace", "already exists"))
+        _confirm_replace(ctx, owner, box, target, before)
+        return
+    if not _wait_for(ctx, target.exists):
+        raise EnvironmentProblem(f"{target.name} was not saved (the Save As box may be showing a message).")
+
+
+REPLACE_WORDS = ("confirm", "replace", "already exists")
+
+
+def _stamp(path: Path) -> tuple[int, int] | None:
+    try:
+        st = path.stat()
+        return st.st_mtime_ns, st.st_size
+    except OSError:
+        return None
+
+
+def _confirm_replace(ctx: ToolContext, owner: WindowInfo, save_box: WindowInfo, target: Path,
+                     before: tuple[int, int] | None) -> None:
+    """Saving over a file asks "Do you want to replace it?". Answer THAT box (never the Save As box behind it),
+    then make sure the file on disk really changed. If it did not, close the leftover boxes so nothing typed later
+    lands in them, and say so: the old file is still there (5.0.2, from task #82)."""
+    from deskagent.tools.visible_open import activate, press_into
+
+    changed = lambda: _stamp(target) != before  # noqa: E731
+    for attempt in range(2):
+        confirm = _dialog(ctx, owner, REPLACE_WORDS, steps=16 if attempt == 0 else 8, strict=True,
+                          not_these=(save_box.handle,))
         if confirm is not None:
             confirm = activate(ctx, confirm)
             press_into(ctx, confirm, ["alt", "y"])
-    if not _wait_for(ctx, target.exists):
-        raise EnvironmentProblem(f"{target.name} was not saved (the Save As box may be showing a message).")
+        if _wait_for(ctx, changed, steps=20):
+            return
+    desktop = _desktop(ctx)
+    for _ in range(3):  # whatever box is still open in front of the app: Escape (= No / Cancel), never Enter
+        active = desktop.active_window()
+        if active is None or active.handle == owner.handle or active.process.lower() != owner.process.lower():
+            break
+        press_into(ctx, active, ["escape"])
+        ctx.token.sleep(0.4)
+    raise EnvironmentProblem(f"{target.name} was NOT replaced: the “replace it?” question was not answered, so the "
+                             "old file is unchanged on disk. Try again (the boxes were closed).")
 
 
 def check_time_to_type(ctx: ToolContext, text: str, process: str, what: str, *, per_line_extra: int = 0) -> None:
@@ -337,6 +379,13 @@ def type_file_in_notepad(ctx: ToolContext, target: Path, content: str, replacing
     if not replacing_ok:
         _replacing(ctx, target)
     overwrite = target.exists()
+    if overwrite:
+        _retype_open_file_in_notepad(ctx, target, content)
+        _settle_saved(ctx, target, content)
+        problem = _check_saved(target, content)
+        if problem:
+            raise EnvironmentProblem(f"Saved {target}, but {problem}")
+        return
     make_folder_on_screen(ctx, target.parent)
     from deskagent.tools.visible_open import start_app
 
@@ -362,6 +411,35 @@ def type_file_in_notepad(ctx: ToolContext, target: Path, content: str, replacing
     with _control(ctx):
         if is_front(ctx, window):
             _human(ctx, window.process).press(["ctrl", "w"])  # close the tab
+
+
+def _retype_open_file_in_notepad(ctx: ToolContext, target: Path, content: str) -> None:
+    """An existing file: open it in Notepad (Windows 11 Notepad switches to its tab if it is already open), select
+    everything, type the new text over it, Ctrl+S, and check the file on disk changed. Replacing through Save As
+    left the old README and USAGE on disk in task #82."""
+    from deskagent.tools.visible_open import activate, open_in_app, press_into, type_into
+
+    before = _stamp(target)
+    window = open_in_app(ctx, "notepad", target)
+    with _control(ctx):
+        human = _human(ctx, window.process)
+        window = activate(ctx, window)
+        human.settle(window.rect)
+        shown = _wait_for_title(ctx, window, target.name)
+        if shown is None:
+            raise EnvironmentProblem(f"{target.name} is not the file in front in Notepad, so nothing was typed.")
+        window = shown
+        _checkpoint(ctx)
+        press_into(ctx, window, ["ctrl", "a"])
+        press_into(ctx, window, ["delete"])
+        type_into(ctx, window, content)
+        _checkpoint(ctx)
+        press_into(ctx, window, ["ctrl", "s"])
+        human.settle(window.rect)
+    if not _wait_for(ctx, lambda: _stamp(target) != before, steps=24):
+        raise EnvironmentProblem(f"{target.name} was not saved: Ctrl+S did not change the file on disk.")
+    if ctx.made_files and str(target.resolve()) in ctx.made_files:
+        _made(ctx, target)
 
 
 def type_file_in_vscode(ctx: ToolContext, target: Path, content: str, *, replacing_ok: bool = False,
@@ -464,7 +542,8 @@ class WriteFileArgs(ToolArgs):
     path: str = Field(description="File to create, e.g. C:/Projects/myshop/app/main.py or notes.txt")
     content: str = Field(max_length=60_000, description="The complete text; it is typed key by key")
     app: Literal["auto", "notepad", "vs code"] = Field(
-        "auto", description="auto (default): code files in VS Code, other text in Notepad; or name the app")
+        "auto", description="auto (default): code and Markdown files in VS Code, other text in Notepad. Code files "
+                            "always go to VS Code")
 
 
 class WriteFileOnScreen(Tool):
@@ -482,6 +561,11 @@ class WriteFileOnScreen(Tool):
             raise EnvironmentProblem("DeskAgent writes .vscode/settings.json itself (desktop.open_project_in_vscode "
                                      "does it). Don't write it; go on with the project's own files.")
         app = args.app
+        note = ""
+        if app == "notepad" and target.suffix.lower() in VSCODE_ONLY:
+            # Windows 11 Notepad corrects words as they are typed ("setUp" became "setup") and restores old tabs:
+            # code and Markdown go to VS Code, which DeskAgent sets up to type exactly (task #82)
+            app, note = "vs code", " (code files always go to VS Code: Notepad changes typed code)"
         if app == "auto":
             open_vscode = any(w.process.lower() == "code.exe" for w in _desktop(ctx).list_windows())
             app = "vs code" if target.suffix.lower() in CODE_SUFFIXES or open_vscode else "notepad"
@@ -492,7 +576,7 @@ class WriteFileOnScreen(Tool):
         else:
             type_file_in_notepad(ctx, target, args.content)
         lines = len(args.content.replace("\r\n", "\n").splitlines())
-        return ToolResult(True, f"Typed and saved {target} in {app} on screen ({lines} lines).",
+        return ToolResult(True, f"Typed and saved {target} in {app} on screen ({lines} lines){note}.",
                           {"output_path": str(target)})
 
 
@@ -568,8 +652,12 @@ VISIBLE_FILE_TOOLS = (MakeFolder, WriteFileOnScreen, TypeTable, SaveAs)
 
 def register_visible_file_tools(registry: ToolRegistry) -> ToolRegistry:
     from deskagent.tools.visible_delete import DeleteFiles
-    from deskagent.tools.visible_email import SendEmail
+    from deskagent.tools.visible_email import SendEmail, SendWhatsApp
+    from deskagent.tools.visible_invoice import MakeInvoice
+    from deskagent.tools.visible_popups import HandlePopup
+    from deskagent.tools.visible_vision import ClickDescribed
 
-    for tool_class in (*VISIBLE_FILE_TOOLS, DeleteFiles, SendEmail):
+    for tool_class in (*VISIBLE_FILE_TOOLS, DeleteFiles, SendEmail, SendWhatsApp, ClickDescribed, HandlePopup,
+                       MakeInvoice):
         registry.register(tool_class())
     return registry

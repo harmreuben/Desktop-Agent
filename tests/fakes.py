@@ -291,6 +291,9 @@ class HumanWindows(FakeDesktop):
                 self.windows.pop(self.active, None)
                 owner = self.windows[self.box_owner]
                 owner["title"] = f"{_P(text).name} - {owner['title'].rsplit(' - ', 1)[-1]}"
+                owner["path"] = text
+                if _P(text).is_file():
+                    owner["text"] = _P(text).read_text(encoding="utf-8")
                 self.active = self.box_owner
             return
         super().press(keys)

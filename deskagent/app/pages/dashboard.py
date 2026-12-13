@@ -7,7 +7,9 @@ from collections.abc import Callable
 
 import time
 
-from PySide6.QtWidgets import QGridLayout, QLabel, QListWidget, QProgressBar, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (
+    QFrame, QGridLayout, QLabel, QListWidget, QProgressBar, QPushButton, QScrollArea, QVBoxLayout, QWidget,
+)
 
 from deskagent.app.widgets import Card, StatusLabel, fill_table, make_table, page_header
 from deskagent.bootstrap import AppContext
@@ -28,7 +30,17 @@ class DashboardPage(QWidget):
         self._speed = SpeedRepository(ctx.db)
         self._telegram = TelegramUserRepository(ctx.db)
 
-        root = QVBoxLayout(self)
+        # 5.0.1: the page scrolls, so on a 1366×768 screen the cards keep their full height instead of being
+        # squashed (5.0's Current job card cut off the text of the cards below it)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        content = QWidget()
+        scroll.setWidget(content)
+        outer.addWidget(scroll)
+        root = QVBoxLayout(content)
         root.setContentsMargins(28, 24, 28, 24)
         root.setSpacing(14)
         root.addWidget(page_header("Dashboard", "What DeskAgent is doing and how it is configured."))
@@ -44,7 +56,8 @@ class DashboardPage(QWidget):
         self.job_time = QLabel()
         self.job_time.setObjectName("muted")
         self.job_steps = QListWidget()
-        self.job_steps.setMaximumHeight(170)
+        self.job_steps.setMinimumHeight(150)
+        self.job_steps.setMaximumHeight(190)
         self.job_problems = QLabel()
         self.job_problems.setObjectName("muted")
         self.job_problems.setWordWrap(True)
@@ -141,7 +154,7 @@ class DashboardPage(QWidget):
 
         recent = Card("Recent tasks")
         self.recent = make_table(["ID", "Title", "Status", "Source", "Created (UTC)"], stretch=1)
-        self.recent.setMinimumHeight(180)
+        self.recent.setMinimumHeight(260)
         recent.body.addWidget(self.recent)
         root.addWidget(recent, 1)
 

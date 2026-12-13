@@ -15,7 +15,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-from deskagent.ai.base import LLMClient
+from deskagent.ai.base import ChatMessage, LLMClient, complete_with_retry
 from deskagent.ai.planner import MAX_ROUNDS, SCREEN_MAX_ROUNDS, Planner, PlanUnusable, summarise
 from deskagent.bootstrap import AppContext
 from deskagent.core.cancellation import CancellationToken, PauseGate
@@ -25,7 +25,8 @@ from deskagent.core.errors import (
     TransientError, VerificationFailed, classify,
 )
 from deskagent.core.task_state import TERMINAL, TaskStatus
-from deskagent.orchestration.issues import BLOCKED, DECLINED, RETRY, ProblemList, near_target, target_of
+from deskagent.orchestration.issues import (BLOCKED, DECLINED, RETRY, ProblemList, is_test_run, near_target,
+                                            proves_tests_pass, target_of)
 from deskagent.orchestration.task_service import StepSpec, TaskRecord
 from deskagent.security.file_access import FileAccessPolicy, default_policy
 from deskagent.tools.base import APPROVAL_REQUIRED, ToolContext, ToolRegistry
@@ -39,6 +40,8 @@ STUCK_STOP_AFTER = 24   # ...this many in a row with nothing working at all: sto
 FIXUP_SHARE, FIXUP_MIN, FIXUP_MAX = 0.15, 5.0, 60.0  # a timed job keeps this share of its time for the fix-up phase
 FIXUP_ROUNDS = 8        # a job with no time set gets this many planning rounds for the fix-up phase
 LESSONS_KEY, MAX_LESSONS = "agent.lessons", 60  # 4.2: what worked after a failure, reused in later jobs
+EARLY_STOP_MINUTES = 20  # 5.0.2: a timed job that says "done" with more time left than this is sent back to check
+EARLY_STOP_TIMES = 3     # …at most this many times; then it may finish (with its report)
 PLAN_FAILURES = 4       # unusable AI replies in a row before the task stops
 MAX_MINUTES_KEY, MAX_MINUTES_DEFAULT = "agent.max_task_minutes", 120  # a task never runs longer than this
 CLOSE_APPS_KEY = "agent.close_opened_apps"  # on by default: the desktop is left clean when a task ends
@@ -145,6 +148,22 @@ class AgentEngine:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self.current_task: int | None = None
+        self._told: dict[int, list[str]] = {}  # 11.0: what you said to a running job, read at its next round
+
+    def tell(self, text: str, task_id: int | None = None) -> int | None:
+        """Pass a message to the job that is running (or to ``task_id``): the AI reads it at the start of its next
+        round, as your words, and changes course if you asked it to. Returns the task it went to, or None."""
+        target = task_id if task_id is not None else self.current_task
+        if target is None or not text.strip():
+            return None
+        with self._lock:
+            self._told.setdefault(target, []).append(text.strip()[:2000])
+        self.ctx.tasks.log(target, "INFO", "task.told", f"You said while it worked: {text.strip()[:300]}")
+        return target
+
+    def _take_told(self, task_id: int) -> list[str]:
+        with self._lock:
+            return self._told.pop(task_id, [])
 
     # ───────────── background loop ─────────────
     def start(self) -> None:
@@ -355,7 +374,10 @@ class AgentEngine:
             tasks.transition(task_id, TaskStatus.PLANNING)
             from deskagent.ai.demo import DemoLLM, is_demo
 
-            llm = DemoLLM() if is_demo(task.instruction) else self.llm_factory()
+            from deskagent.ai.selftest import SelfTestLLM, is_selftest
+
+            llm = (DemoLLM() if is_demo(task.instruction) else SelfTestLLM() if is_selftest(task.instruction)
+                   else self.llm_factory())
             if task.on_screen and self.desktop is None:
                 raise EnvironmentProblem("Screen mode needs desktop control, which is only available on Windows.")
             if task.mode != "auto":
@@ -372,7 +394,8 @@ class AgentEngine:
                                    speed=self._speed, pause_gate=self.pause_gate, activity=self.activity,
                                    on_user_input=self.user_input_detected, code=self.code,
                                    memory=self.memory, browser=self.browser, images=[],
-                                   visible_pointer=task.on_screen, made_files=set(), launched={})
+                                   visible_pointer=task.on_screen, made_files=set(), launched={},
+                                   vision=self._vision_for(llm))
             self._task_ctx = tool_ctx
             notes = self.memory.planner_notes(task.instruction) + self._recent_context(task) + \
                 self._lessons_note(registry)
@@ -401,10 +424,12 @@ class AgentEngine:
             self._problems = problems
             fixing = False            # the fix-up phase: the rest is done, now the listed problems
             fixup_rounds = 0
+            sent_back = 0             # times a timed job was told it is not finished yet (task #82 stopped 7½ h early)
             in_a_row = 0              # failed steps with nothing working in between
             plan_failures = 0
             worked = 0                # steps that did real work (not only a reply)
             just_failed, failed_in = None, 0  # the last problem, and its round (an immediate redo fixes it)
+            tests_failed: set[str] = set()  # projects whose tests failed with no file changed since (5.0.2)
             work_log: list[str] = []  # one line per step, so a long job never loses track of what it did
             carried = self._parent_resume(task)  # 4.0: a job that carries on after an interruption
             if carried:
@@ -439,6 +464,10 @@ class AgentEngine:
                              "steps. When the job is done, stop (continue_after false).")
                 if task.on_screen:
                     clock += self._typing_note()
+                for said in self._take_told(task_id):
+                    results.append(("(the user, while you work)",
+                                    f"MESSAGE FROM THE USER: {said}\nThis comes from the user directly: follow it "
+                                    "(it may change the plan or the priorities), within the usual safety rules."))
                 extra = self._work_log(work_log) + problems.planner_note(fixing)
                 try:
                     plan = self._plan_waiting_for_ai(planner, task, token, results, round_no, notes + clock + extra,
@@ -478,6 +507,20 @@ class AgentEngine:
                         raise TaskLimitReached(f"Stopped: this task reached its time limit of {max_minutes:g} "
                                                "minutes. Nothing more was done. Ask again to continue."
                                                + self._problem_tail(problems))
+                    rerun = self._same_failing_rerun(step, tests_failed)
+                    if rerun:
+                        tasks.update_step(step_id, "skipped", rerun)
+                        for later in step_ids[position + 1:]:
+                            tasks.update_step(later, "skipped", "Not run: an earlier step in its round was refused.")
+                        tasks.log(task_id, "INFO", "task.rerun_refused", rerun)
+                        results.append((step.description, rerun))
+                        work_log.append(f"↺ {step.description[:110]} (not re-run: nothing changed)")
+                        in_a_row += 1
+                        if in_a_row >= STUCK_STOP_AFTER:
+                            raise TaskLimitReached(f"Stopped: {in_a_row} steps in a row got nowhere."
+                                                   + self._problem_tail(problems))
+                        failed_round = True
+                        break
                     try:
                         observation, commit = self._run_step(task_id, executed, step, step_id, tool_ctx)
                     except OperationCancelled:
@@ -493,6 +536,8 @@ class AgentEngine:
                         break
                     except AgentError as exc:
                         kind = BLOCKED if isinstance(exc, PermissionDenied) else RETRY
+                        if kind == RETRY and is_test_run(step.tool, step.arguments):
+                            tests_failed.add(target_of(step.arguments, step.tool))
                         just_failed = self._carry_on_after(exc, step, step_id, step_ids, position, problems, results,
                                                            work_log, task_id, kind)
                         failed_in = round_no
@@ -511,10 +556,12 @@ class AgentEngine:
                     self._keep_place(task_id, asked, started, work_log, problems)
                     in_a_row = 0
                     worked += step.tool != "agent.reply"
+                    self._note_change(step, tests_failed)
                     fixed_now = problems.succeeded(step.tool, step.arguments, step.description)
                     if (just_failed is not None and just_failed.open and just_failed.kind == RETRY
                             and step.tool == just_failed.tool and round_no == failed_in + 1
-                            and near_target(just_failed.target, target_of(step.arguments))):
+                            and not just_failed.target.startswith("tests=")
+                            and near_target(just_failed.target, target_of(step.arguments, step.tool))):
                         problems.fix(just_failed, f"redone another way: “{step.description[:110]}” worked")
                         fixed_now.append(just_failed)
                     for fixed in fixed_now:
@@ -537,6 +584,14 @@ class AgentEngine:
                                         + plan.next_task.strip()[:1500]))
                         plan.next_task = None
                         continue
+                    if asked is not None and left > EARLY_STOP_MINUTES and sent_back < EARLY_STOP_TIMES:
+                        sent_back += 1
+                        open_now = problems.to_retry()
+                        tasks.log(task_id, "INFO", "task.not_done_yet", f"The AI said it was done with {left:.0f} "
+                                                                       f"minutes left; sent back ({sent_back}).")
+                        results.append(("(not finished)", self._not_done_yet(left, open_now, sent_back)))
+                        fixing = fixing or bool(open_now)
+                        continue
                     if fixing or not problems.to_retry():
                         break
                     fixing = True  # the job is done apart from the fix-later list: now solve those
@@ -557,12 +612,13 @@ class AgentEngine:
                 summary = results[0][1]
             else:
                 quick = None
-                if self.quick_factory is not None and not isinstance(llm, DemoLLM):
+                if self.quick_factory is not None and not isinstance(llm, (DemoLLM, SelfTestLLM)):
                     try:
                         quick = self.quick_factory()
                     except AgentError:
                         quick = None
-                summary = summarise(quick or llm, task.instruction, results, token)
+                open_now = [f"#{p.number} {p.step}: {p.error}" for p in problems.items if not p.fixed]
+                summary = summarise(quick or llm, task.instruction, results, token, unsolved=open_now)
             token.raise_if_cancelled()
             followup, why_not = (self._queue_followup(task, plan.next_task, token) if task.mode == "auto"
                                  else (None, None))
@@ -920,6 +976,66 @@ class AgentEngine:
                       "try ONE different way now, otherwise carry on with the other parts of the job. It is on the "
                       "fix-later list and comes back at the end.")
         return f"{head}: {exc}\n{advice}"
+
+    def _vision_for(self, llm):
+        """desktop.click_described asks the task's own AI service where something is in a picture (7.0)."""
+        from deskagent.ai.demo import DemoLLM
+        from deskagent.ai.selftest import SelfTestLLM
+
+        if isinstance(llm, (DemoLLM, SelfTestLLM)) or llm is None:
+            return None
+
+        def ask(jpeg: bytes, question: str) -> str:
+            reply = complete_with_retry(llm, [ChatMessage("user", question, images=(jpeg,))], max_tokens=200,
+                                        temperature=0.0)
+            return reply.text
+
+        return ask
+
+    READ_ONLY_WORDS = ("read", "list", "search", "inspect", "git_status", "git_diff", "git_log", "http_check",
+                       "screenshot", "find", "look", "reply", "wait", "status", "describe")
+
+    @staticmethod
+    def _same_failing_rerun(step, tests_failed: set[str]) -> str:
+        """Task #82 ran the same failing tests six ways without changing a file. A test run right after a failed one,
+        with nothing changed in between, would fail the same way: it is not run, and the AI is told what to do."""
+        if not tests_failed or not is_test_run(step.tool, step.arguments):
+            return ""
+        if target_of(step.arguments, step.tool) not in tests_failed:
+            return ""
+        return ("NOT RUN: these tests already failed and no file has been changed since, so running them again (in "
+                "any spelling: python/py, discover, -t, one file) fails the same way. Read the error output above: "
+                "find the FILE and LINE it names (e.g. 'Failed to import test module: test_cli' means "
+                "tests/test_cli.py cannot import something - read that file and the module it imports, and check "
+                "names like nyumba/__main__.py vs main.py). Change the file that is wrong, THEN run the tests again.")
+
+    @classmethod
+    def _note_change(cls, step, tests_failed: set[str]) -> None:
+        """A step that changes something (writes, edits, installs) lets the tests run again; reading does not."""
+        if not tests_failed:
+            return
+        if is_test_run(step.tool, step.arguments):
+            if proves_tests_pass(step.tool, step.arguments):
+                tests_failed.discard(target_of(step.arguments, step.tool))  # the whole suite ran and passed
+            return
+        name = step.tool.rsplit(".", 1)[-1]
+        if not any(w in name for w in cls.READ_ONLY_WORDS):
+            tests_failed.clear()
+
+    @staticmethod
+    def _not_done_yet(left: float, open_now, times: int) -> str:
+        """A timed job said "done" early (task #82: 2½ of 10 hours). It goes back over the request instead."""
+        parts = [f"NOT FINISHED: you said the job is done, but {left:.0f} of the minutes the user asked for are left. "
+                 "Before stopping, go through the user's request stage by stage and CHECK each one against what "
+                 "really exists (read the files, run the tests with code.run_tests, look at the saved workbook). Do "
+                 "what is missing or wrong, then the extras, and keep working in small finished pieces."]
+        if open_now:
+            parts.append(f"{len(open_now)} problem(s) are still not solved: work on them with a DIFFERENT approach "
+                         "(read the error text first; for failing tests, open the file the error names and fix it).")
+        if times >= EARLY_STOP_TIMES:
+            parts.append("If, after checking, everything asked for really is done and verified, you may finish now "
+                         "with an honest summary.")
+        return " ".join(parts)
 
     @staticmethod
     def _work_log(lines: list[str]) -> str:

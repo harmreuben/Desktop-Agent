@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from pathlib import Path
 
@@ -33,6 +34,7 @@ START_NAMES: dict[str, tuple[str, frozenset[str]]] = {
     "vs code": ("Visual Studio Code", frozenset({"code.exe"})),
     "snipping tool": ("Snipping Tool", frozenset({"snippingtool.exe"})),
 }
+_log = logging.getLogger("deskagent.typing")
 OPEN_KEYS = {"excel": ["ctrl", "f12"], "word": ["ctrl", "f12"], "powerpoint": ["ctrl", "f12"]}  # else Ctrl+O
 BROWSERS = frozenset({"chrome.exe", "msedge.exe", "firefox.exe", "brave.exe"})
 
@@ -81,12 +83,60 @@ def type_into(ctx: ToolContext, window: WindowInfo, text: str, chunk: int = 24) 
         press_into(ctx, window, ["capslock"])
         if caps():
             raise EnvironmentProblem("Caps Lock is on and could not be turned off, so nothing was typed.")
-    for start in range(0, len(text), chunk):
+    recovered = stalls = 0
+    text = text.replace("\r\n", "\n")
+    start = 0
+    while start < len(text):
         _checkpoint(ctx)
         if not is_front(ctx, window):
-            raise EnvironmentProblem(f"“{window.title}” is no longer in front, so typing stopped after "
-                                     f"{start} of {len(text)} characters. Nothing was typed anywhere else.")
-        human.type(text[start:start + chunk])
+            thief = _desktop(ctx).active_window()
+            if recovered < MAX_FOCUS_RECOVERIES and _passing_interruption(window, thief):
+                # 6.0: a notification, Start/search, DeskAgent's own window or a popup of the same app took the
+                # keyboard for a moment (tasks #82: VS Code at 24 of 49 characters, the terminal at 504 of 613).
+                # Bring the window back with the cursor and carry on exactly where typing stopped.
+                ctx.token.sleep(FOCUS_SETTLE)
+                try:
+                    window = activate(ctx, window)
+                except EnvironmentProblem:
+                    pass
+                if is_front(ctx, window):
+                    recovered += 1
+                    _log.info("Typing resumed in %s at %d of %d characters (%s had come in front)",
+                              window.title[:60], start, len(text), thief.process if thief is not None else "nothing")
+                    continue
+            who = f"“{thief.title[:60]}” ({thief.process})" if thief is not None else "nothing"
+            raise EnvironmentProblem(f"“{window.title}” is no longer in front ({who} came in front), so typing "
+                                     f"stopped after {start} of {len(text)} characters. Nothing was typed anywhere "
+                                     "else.")
+        piece = text[start:start + chunk]
+        # every key is checked (6.0): if the window loses the keyboard mid-way, typing stops before the next key,
+        # so the exact place is known and nothing goes into the other window
+        typed = human.type(piece, guard=lambda: is_front(ctx, window))
+        typed = typed if isinstance(typed, int) else len(piece)
+        stalls = stalls + 1 if typed == 0 else 0
+        if stalls > 20:
+            raise EnvironmentProblem(f"“{window.title}” keeps losing the keyboard, so typing stopped after {start} of "
+                                     f"{len(text)} characters.")
+        start += typed
+
+
+MAX_FOCUS_RECOVERIES = 3
+FOCUS_SETTLE = 0.8
+PASSING_PROCESSES = frozenset({"searchui.exe", "searchapp.exe", "searchhost.exe", "startmenuexperiencehost.exe",
+                               "shellexperiencehost.exe", "textinputhost.exe", "explorer.exe", "python.exe",
+                               "pythonw.exe", "deskagent.exe", "applicationframehost.exe", "lockapp.exe"})
+
+
+def _passing_interruption(window: WindowInfo, thief: WindowInfo | None) -> bool:
+    """Something that takes the keyboard for a moment and is safe to click away from: Windows' own pop-ups and
+    taskbar, DeskAgent's own window, or a box of the same app. Another app you opened is never fought over."""
+    if thief is None:
+        return True
+    process = thief.process.lower()
+    if process == window.process.lower():
+        # the same app: its own pop-up (VS Code's quick-pick, a notification). Never a Save/Replace question.
+        return not any(w in thief.title.lower() for w in ("save", "replace", "confirm", "delete", "discard"))
+    return process in PASSING_PROCESSES and "file explorer" not in thief.title.lower()
 
 
 def press_into(ctx: ToolContext, window: WindowInfo, keys: list[str]) -> None:

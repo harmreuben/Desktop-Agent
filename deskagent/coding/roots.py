@@ -125,6 +125,11 @@ class CodeRoots:
         if not text:
             raise PermissionDenied("Name the project folder.")
         candidate = Path(text).expanduser()
+        if not candidate.is_absolute() and candidate.parts and self.workspace is not None and \
+                candidate.parts[0].lower() == Path(self.workspace).name.lower() and len(candidate.parts) > 1:
+            # "DeskAgent\nyumba-rentals" as written in a request means the folder inside the DeskAgent workspace
+            # (task #82 looked for …\DeskAgent\projects\DeskAgent\nyumba-rentals)
+            candidate = Path(*candidate.parts[1:])
         roots = self.roots()
         # Projects made on screen (File Explorer + VS Code) live directly in the workspace, next to "projects".
         places = roots + [w for w in (self.workspace,) if w not in roots and w != self.data_dir]

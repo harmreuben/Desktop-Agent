@@ -928,9 +928,16 @@ class GeneralTab(QWidget):
         token_row.addWidget(show_btn)
         token_row.addWidget(new_btn)
         api.body.addLayout(token_row)
+        panel_btn = QPushButton("Open the control panel")
+        panel_btn.setToolTip("This PC, your other PCs (with the team folder), the current job, recent tasks, "
+                             "projects and recipes, in your browser. Needs the local API on.")
+        panel_btn.setEnabled(ctx.secrets is not None)
+        panel_btn.clicked.connect(self._open_panel)
+        api.body.addWidget(panel_btn)
         self.api_msg = StatusLabel()
         api.body.addWidget(self.api_msg)
         root.addWidget(api)
+        root.addWidget(self._team_card(ctx))
 
         setup = Card("Setup")
         setup.body.addWidget(hint("Go through the first-run steps again: AI provider, Telegram, PIN."))
@@ -1155,6 +1162,91 @@ class GeneralTab(QWidget):
         self.ctx.preferences.set(self._api_key, checked, ACTOR)
         self.ctx.audit.record("api.enabled", actor=ACTOR, source="desktop", details={"enabled": checked})
         self.api_msg.set_status("Saved. Restart DeskAgent to apply.", "success")
+
+    def _team_card(self, ctx) -> QWidget:
+        """9.0/17.0: your PCs as a team through a shared folder. The team code is kept in Credential Manager and is
+        typed here on each PC, never sent through chat."""
+        from deskagent.sessions import team as tm
+
+        card = Card("Team folder (your PCs together)")
+        card.body.addWidget(hint("Both PCs share their status, lessons and handed-over jobs through a folder both can "
+                                 "reach (OneDrive, Google Drive, a shared folder). On the first PC click Make a new "
+                                 "code; type the same code on the other PC. Files without the code are ignored."))
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Folder"))
+        self.team_folder = QLineEdit(str(ctx.preferences.get(tm.FOLDER_KEY) or ""))
+        self.team_folder.setPlaceholderText(r"C:\Users\you\OneDrive\DeskAgent-team")
+        row.addWidget(self.team_folder, 1)
+        browse = QPushButton("Browse…")
+        browse.clicked.connect(lambda: self.team_folder.setText(
+            QFileDialog.getExistingDirectory(self, "Choose the team folder") or self.team_folder.text()))
+        row.addWidget(browse)
+        card.body.addLayout(row)
+        code_row = QHBoxLayout()
+        code_row.addWidget(QLabel("Team code"))
+        self.team_code = QLineEdit()
+        self.team_code.setEchoMode(QLineEdit.EchoMode.Password)
+        self.team_code.setPlaceholderText("saved" if ctx.secrets is not None and ctx.secrets.get(tm.KEY_NAME)
+                                          else "not set")
+        self.team_code.setAccessibleName("Team code")
+        code_row.addWidget(self.team_code, 1)
+        make = QPushButton("Make a new code")
+        make.clicked.connect(lambda: (self.team_code.setText(tm.new_key()),
+                                      self.team_code.setEchoMode(QLineEdit.EchoMode.Normal)))
+        code_row.addWidget(make)
+        card.body.addLayout(code_row)
+        buttons = QHBoxLayout()
+        save = QPushButton("Save and turn on")
+        save.setObjectName("primary")
+        save.clicked.connect(self._team_save)
+        off = QPushButton("Turn off")
+        off.clicked.connect(lambda: (ctx.preferences.set(tm.ON_KEY, False, ACTOR),
+                                     self.team_msg.set_status("Team folder off.", "neutral")))
+        for w in (save, off, make):
+            w.setEnabled(ctx.secrets is not None)
+        buttons.addWidget(save)
+        buttons.addWidget(off)
+        buttons.addStretch()
+        card.body.addLayout(buttons)
+        self.team_msg = StatusLabel()
+        if ctx.preferences.get(tm.ON_KEY, False):
+            self.team_msg.set_status("On.", "success")
+        card.body.addWidget(self.team_msg)
+        return card
+
+    def _team_save(self) -> None:
+        from deskagent.sessions import team as tm
+
+        folder = Path(self.team_folder.text().strip().strip('"')).expanduser()
+        if not self.team_folder.text().strip() or not folder.is_dir():
+            self.team_msg.set_status("Choose a folder that exists on this PC.", "warning")
+            return
+        code = self.team_code.text().strip()
+        if code:
+            if len(code) < 16:
+                self.team_msg.set_status("The team code is at least 16 characters (use Make a new code).", "warning")
+                return
+            self.ctx.secrets.set(tm.KEY_NAME, code)
+        elif not self.ctx.secrets.get(tm.KEY_NAME):
+            self.team_msg.set_status("Type the team code (or make one on the first PC).", "warning")
+            return
+        self.ctx.preferences.set(tm.FOLDER_KEY, str(folder), ACTOR)
+        self.ctx.preferences.set(tm.ON_KEY, True, ACTOR)
+        self.team_code.clear()
+        self.team_code.setEchoMode(QLineEdit.EchoMode.Password)
+        self.team_code.setPlaceholderText("saved")
+        self.team_msg.set_status("On. Each PC needs its own name (/pcname pc1, /pcname pc2 in Telegram).", "success")
+
+    def _open_panel(self) -> None:
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QDesktopServices
+
+        from deskagent.api.server import ENABLED_KEY, panel_address
+
+        if not self.ctx.preferences.get(ENABLED_KEY, False):
+            self.api_msg.set_status("Turn on the local API above and restart DeskAgent first.", "warning")
+            return
+        QDesktopServices.openUrl(QUrl(panel_address(self.ctx)))
 
     def _show_token(self) -> None:
         from deskagent.api.server import ensure_token

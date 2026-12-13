@@ -102,7 +102,36 @@ def create_api(ctx: AppContext, engine: AgentEngine | None) -> FastAPI:
             engine.cancel(task_id, actor="api")
         return {"id": task_id, "cancel_requested": True}
 
+    # ── the control panel (9.0, 15.0, 20.0) ──
+    from fastapi.responses import HTMLResponse
+
+    from deskagent.api.panel import PAGE, panel_data
+
+    @app.get("/panel", response_class=HTMLResponse)
+    def panel() -> str:
+        return PAGE  # holds no data; everything comes from /panel/data with the token
+
+    @app.get("/panel/data", dependencies=[Depends(require_token)])
+    def panel_json() -> dict[str, Any]:
+        return panel_data(ctx, engine)
+
+    @app.post("/panel/recipe/{name}", status_code=201, dependencies=[Depends(require_token)])
+    def run_recipe(name: str) -> dict[str, Any]:
+        text = (ctx.preferences.get("telegram.recipes", {}) or {}).get(name.lower())
+        if not text:
+            raise HTTPException(404, "No such recipe.")
+        task = ctx.tasks.create_task(text, "api", requested_by="panel", title=f"recipe: {name.lower()}",
+                                     on_screen=bool(ctx.preferences.get("agent.screen_default", True)))
+        if engine is not None:
+            engine.wake()
+        return task_json(task)
+
     return app
+
+
+def panel_address(ctx) -> str:
+    """The panel's address on this computer, with the token after # (never sent to the server)."""
+    return f"http://{HOST}:{int(ctx.preferences.get(PORT_KEY, DEFAULT_PORT))}/panel#t={ensure_token(ctx)}"
 
 
 class LocalApiServer:

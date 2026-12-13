@@ -19,17 +19,57 @@ BLOCKED = "blocked"    # refused by a safety rule: never retried, another route 
 DECLINED = "declined"  # you said no (or did not answer): never retried, never worked around
 
 
-def target_of(arguments: dict | None) -> str:
-    """A short, comparable description of what a step acted on ("path=C:\\x\\a.py", "command=python -m unittest")."""
+TEST_WORDS = ("unittest", "pytest", "nose2", "manage.py test", "npm test", "npm run test", "jest", "vitest")
+
+
+def _command_text(arguments: dict) -> str:
+    command = arguments.get("command")
+    if isinstance(command, list):
+        return " ".join(str(c) for c in command).strip().lower()
+    return command.strip().lower() if isinstance(command, str) else ""
+
+
+def is_test_run(tool: str, arguments: dict | None) -> bool:
+    """Running the project's tests, whichever way it was written (task #82 tried six spellings of one test run)."""
+    if tool == "code.run_tests":
+        return True
+    return tool in ("code.run", "desktop.run_in_terminal", "code.run_in_terminal") and \
+        any(w in _command_text(arguments or {}) for w in TEST_WORDS)
+
+
+def _project_key(arguments: dict) -> str:
+    raw = str(arguments.get("project") or arguments.get("folder") or "").strip().strip('"').replace("/", "\\")
+    return raw.rstrip("\\").rsplit("\\", 1)[-1].lower()
+
+
+def target_of(arguments: dict | None, tool: str = "") -> str:
+    """A short, comparable description of what a step acted on ("path=C:\\x\\a.py", "command=python -m unittest").
+    Every test run of one project is the same thing ("tests=nyumba-rentals"), however the command was spelled; any
+    other command is told apart by the command itself, not the project (task #82: one passing command marked five
+    different failing ones as fixed)."""
     arguments = arguments or {}
+    if is_test_run(tool, arguments):
+        return f"tests={_project_key(arguments)}"
+    command = _command_text(arguments)
+    if command:
+        return "command=" + command[:200]
     for key in TARGET_KEYS:
         value = arguments.get(key)
         if isinstance(value, str) and value.strip():
             return f"{key}={value.strip().lower()[:200]}"
-    command = arguments.get("command")
-    if isinstance(command, list) and command:
-        return "command=" + " ".join(str(c) for c in command).lower()[:200]
     return ""
+
+
+def proves_tests_pass(tool: str, arguments: dict | None) -> bool:
+    """Only a full test run that was required to pass shows the tests are fixed: not a run told that failing is
+    fine, and not a run of one file (task #82: an allow_failure run of test_cli.py "fixed" the failing suite)."""
+    arguments = arguments or {}
+    if arguments.get("allow_failure") is True or arguments.get("require_pass") is False:
+        return False
+    if tool == "code.run_tests":
+        return not str(arguments.get("path") or "").strip()
+    words = _command_text(arguments).split()
+    return not any(w.endswith(".py") or w.startswith("tests.") or "::" in w for w in words[1:])
 
 
 def near_target(a: str, b: str) -> bool:
@@ -84,10 +124,11 @@ class ProblemList:
     # ───────── recording ─────────
     def add(self, step: str, tool: str, arguments: dict | None, error: str, kind: str = RETRY,
             step_id: int | None = None, exc: BaseException | None = None) -> Problem:
-        target = target_of(arguments)
+        target = target_of(arguments, tool)
         for problem in self.items:
-            if problem.open and problem.tool == tool and problem.target == target and _same_error(problem.error,
-                                                                                                    error):
+            if problem.open and problem.target == target and (
+                    target.startswith("tests=") or (problem.tool == tool and _same_error(problem.error, error))):
+                # every failing run of the same tests is one problem, however it was spelled or whatever it said
                 problem.attempts += 1
                 if step_id is not None:
                     problem.step_ids.append(step_id)
@@ -100,10 +141,13 @@ class ProblemList:
     def succeeded(self, tool: str, arguments: dict | None, step: str) -> list[Problem]:
         """A step worked: problems on the same tool and the same thing (or the same tool with no particular
         thing) count as fixed. Returns the problems this fixed."""
-        target = target_of(arguments)
+        target = target_of(arguments, tool)
+        if target.startswith("tests=") and not proves_tests_pass(tool, arguments):
+            return []
         fixed = []
         for problem in self.items:
-            if problem.open and problem.kind == RETRY and problem.tool == tool and problem.target == target:
+            if problem.open and problem.kind == RETRY and problem.target == target and (
+                    problem.tool == tool or target.startswith("tests=")):
                 problem.fixed, problem.how = True, f"“{step[:120]}” worked"
                 fixed.append(problem)
         return fixed

@@ -29,6 +29,55 @@ It installs Inno Setup with winget if it's missing. Add `-SkipTests` to build fa
 
 The rest of this README is about running DeskAgent from source.
 
+## What's new in 20.0.0
+
+20.0.0 is one complete update from 5.0.1 to 20.0, for Windows (docs/RELEASE_20_0_0.md has a table of each version). Anything that runs on its own stays off until you switch it on.
+
+- **7.0:**
+  - click by description;
+  - pop-up boxes closed gently, never answered when they ask a real question;
+  - Excel in another language falls back to click by description.
+- **8.0:**
+  - WhatsApp Web;
+  - Outlook on the web;
+  - invoices in Excel with formulas, checked;
+  - Google Sheets. Sending always asks first.
+- **9.0, 17.0, 20.0:** a team folder shared by your PCs (status, shared lessons, `/handoff pc2 <job>`, `/team`).
+- **10.0, 20.0:** `/project`, a goal over several days, one part a day after you approve, with every day's report kept.
+- **11.0:**
+  - `/tell` changes a running job's course;
+  - spoken stop/pause/resume/cancel;
+  - `/speak` reads results aloud or sends them as sound.
+- **12.0:** `/teach` writes a recipe from a job you do yourself. It never records your keys.
+- **13.0, 18.0:** recipe files and starter recipes (M-Pesa summary, bookkeeping, payroll draft, sales, school report), plus `/audit`.
+- **15.0:** a control panel in your browser on this PC (Settings → Local API → Open the control panel).
+- **16.0:** `/watch` screen pictures on your phone.
+- **19.0:** `/selfreview` proposes lessons from recent failures, and you approve them.
+
+## What's new in 6.0.0
+
+See docs/RELEASE_6_0_0.md. It fixes what task #82 showed and adds the 6.0 reliability work plus the Windows features from the 7–16 roadmap that could be built and tested.
+
+- **Long jobs:**
+  - a timed job that says "done" hours early is sent back to check every stage;
+  - failing tests are one problem, and a rerun with nothing changed is refused until a file is fixed;
+  - the final report may not claim "completed" while problems remain.
+- **Files:**
+  - code and Markdown always go to VS Code;
+  - replacing a file in Notepad types over the opened file;
+  - a "replace it?" question that was not answered is reported instead of looking saved.
+- **Typing:** every key checks that the window still has the keyboard. After a notification or pop-up, typing carries on at the exact character. The error names what came in front.
+- **New commands and tools:**
+  - `/selftest` (and the button on Live Desktop) checks Notepad, VS Code, the terminal and Excel on this PC one by one, with no AI;
+  - click by description (7.0);
+  - WhatsApp Web after your yes (8.0);
+  - `/recipe` saved jobs (13.0);
+  - `/watch` screen pictures on your phone for a set time (16.0).
+
+## What's new in 5.0.1
+
+- The Dashboard scrolls instead of squashing its cards on a 1366×768 screen (docs/RELEASE_5_0_1.md).
+
 ## What's new in 5.0.0
 
 See docs/RELEASE_5_0_0.md (it includes everything in 3.0.0 below).

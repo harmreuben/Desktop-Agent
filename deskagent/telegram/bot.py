@@ -28,6 +28,7 @@ from deskagent.core.errors import AgentError, EnvironmentProblem, PermissionDeni
 from deskagent.core.task_state import TERMINAL, TaskStatus
 from deskagent.database.telegram_repository import TelegramUserRepository
 from deskagent.security.secrets import KnownSecret
+from deskagent.telegram.more import MoreCommands
 
 log = logging.getLogger("deskagent.telegram")
 
@@ -40,6 +41,12 @@ SENDABLE = {".xlsx", ".xlsm", ".csv", ".docx", ".pptx", ".pdf", ".png", ".jpg", 
 MAX_RESULT_FILES = 5
 ENABLED_KEY = "telegram.enabled"
 ACTOR_PREFIX = "telegram"
+
+WATCH_EVERY = 30.0    # seconds between /watch pictures
+WATCH_DEFAULT = 2     # minutes
+WATCH_LONGEST = 30
+MAX_RECIPES = 40
+RECIPE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$")
 
 HELP = """DeskAgent commands
 Send any message to give the agent a task, e.g. “Analyse sales.xlsx in my Documents and make a report”.
@@ -60,6 +67,17 @@ Send any message to give the agent a task, e.g. “Analyse sales.xlsx in my Docu
 /continue N or /discard N – after a restart, go on with an interrupted task or drop it
 /progress N – a progress message every N minutes while a task runs (0 = off)
 /demo – a 2-minute visible test of the mouse and keyboard that needs no AI
+/selftest – check Notepad, VS Code, the terminal and Excel on this PC, one by one (no AI)
+/watch [minutes] – a picture of the screen every half minute for that long (default 2, up to 30); /watch off
+/recipe save NAME <job> – save a job you repeat; /recipe NAME runs it; /recipes lists them; /recipe remove NAME
+/recipe starters – ready-made recipes (M-Pesa summary, bookkeeping, payroll draft…); /recipe export NAME – as a file
+/tell <text> – tell the running task something (change of plan); voice notes saying stop, pause, resume or cancel work too
+/speak pc|phone|both|off – results read aloud on this PC and/or sent as sound
+/project new NAME | goal | days | HH:MM | hours – a goal over several days, one part a day after you approve; /projects
+/teach start NAME – do a job yourself while it watches the windows; /teach stop writes it as a recipe
+/team on <folder> – share status, lessons and jobs with your other PC through a shared folder; /team – all PCs
+/handoff pc2 <job> – give a job to another PC (needs /team); its result comes here
+/selfreview – it reviews its own recent failures and proposes lessons; /audit – the latest actions on record
 /ai – your AI services; /ai default NAME, /ai backup NAME, /ai nobackup NAME, /ai test [NAME], /ai tokens N
 /failshots on|off – a picture of the screen when a task fails (on by default)
 /diagnostics – a report to send for help (no keys or passwords inside)
@@ -153,7 +171,7 @@ class _HeldMessage:
     timer: Any = None
 
 
-class TelegramBot:
+class TelegramBot(MoreCommands):
     def __init__(self, ctx, api, engine=None, *, background: bool = True) -> None:
         self.ctx = ctx
         self.api = api
@@ -177,6 +195,8 @@ class TelegramBot:
         self.split_wait = SPLIT_WAIT
         self._held: dict[tuple[int, int], _HeldMessage] = {}
         self._held_lock = threading.Lock()
+        self._watch_stop: threading.Event | None = None  # /watch: pictures of the screen for a while (16.0)
+        self.watch_every = WATCH_EVERY
 
     # ───────────── life cycle ─────────────
     def check(self) -> dict:
@@ -223,6 +243,8 @@ class TelegramBot:
 
     def stop(self, timeout: float = 5.0) -> None:
         self._stop.set()
+        if self._watch_stop is not None:
+            self._watch_stop.set()
         self._outbox.put(None)
         for thread in (self._thread, self._sender):
             if thread is not None:
@@ -443,6 +465,8 @@ class TelegramBot:
         self.ctx.audit.record("telegram.voice", actor=f"{ACTOR_PREFIX}:{m.user_id}", source="telegram",
                               details={"seconds": sound.get("duration"), "characters": len(text)})
         self.send(m.chat_id, f"🎙 I heard: “{text[:1500]}”", m.user_id)
+        if self.voice_command(m, user, text, f"{ACTOR_PREFIX}:{m.user_id}"):
+            return  # stop, pause, resume, cancel, or "tell it …" for the running task (11.0)
         self._create_task(m, user, msg_id, text, "auto")
 
     # ───────────── 4.1: scheduled jobs (off unless you switch them on) ─────────────
@@ -498,6 +522,7 @@ class TelegramBot:
                 self.run_due_schedules()
             except Exception:  # noqa: BLE001 - the clock must keep going
                 log.exception("Scheduled jobs check failed")
+            self.clock_tick()  # approved projects and the team folder (each does nothing while off)
 
     def run_due_schedules(self, now=None) -> list[int]:
         """Start the jobs that are due now (only when scheduled jobs are on). Returns the new task ids."""
@@ -596,6 +621,10 @@ class TelegramBot:
             "/pause": lambda: self._pause(m, actor),
             "/progress": lambda: self._progress(m, rest, actor),
             "/demo": lambda: self._demo(m, user, msg_id),
+            "/selftest": lambda: self._selftest(m, user, msg_id),
+            "/watch": lambda: self._watch(m, user, rest, actor),
+            "/recipe": lambda: self._recipe(m, user, msg_id, rest, actor),
+            "/recipes": lambda: self._recipe(m, user, msg_id, "", actor),
             "/ai": lambda: self._ai(m, user, rest, actor),
             "/failshots": lambda: self._failshots(m, rest, actor),
             "/diagnostics": lambda: self._diagnostics(m, user, actor),
@@ -625,7 +654,7 @@ class TelegramBot:
             "/remember": lambda: self._remember(m, rest, actor),
             "/memories": lambda: self.send(m.chat_id, self.memories_text(), m.user_id),
             "/forget": lambda: self._forget(m, rest, actor),
-        }.get(command)
+        }.get(command) or self.more_handlers(m, user, msg_id, rest, actor).get(command)
         if handler is None:
             self.send(m.chat_id, f"Unknown command {command}. Send /help for the list.", m.user_id)
             return
@@ -711,6 +740,8 @@ class TelegramBot:
             target = folder / f"{Path(name).stem} ({n}){Path(name).suffix}"
             n += 1
         saved = self.api.download(doc["file_id"], target)
+        if not m.text and self.received_recipe_file(m, saved):
+            return  # a recipe from another DeskAgent: shown in full, added only with /recipe install
         record_task = None
         if m.text:
             instruction = f"{m.text}\n(The file I sent is saved at: {saved})"
@@ -986,6 +1017,96 @@ class TelegramBot:
         self.ctx.audit.record("telegram.screenshot", actor=actor, source="telegram", details={"file": path.name})
         self.send_file(m.chat_id, path, "The screen right now", m.user_id)
 
+    def _watch(self, m: Incoming, user, rest: str, actor: str) -> None:
+        """/watch [minutes]: a picture of the screen every half minute, for that long (default 2, at most 30).
+        /watch off stops. It runs only because you asked, and ends by itself."""
+        if not user.can_approve:
+            raise PermissionDenied("Only accounts that can approve actions may see the screen.")
+        word = rest.strip().lower()
+        if word in ("off", "stop"):
+            stopped = self._watch_stop is not None and not self._watch_stop.is_set()
+            if self._watch_stop is not None:
+                self._watch_stop.set()
+            self.send(m.chat_id, "Stopped watching." if stopped else "Nothing was being watched.", m.user_id)
+            return
+        try:
+            minutes = max(1, min(WATCH_LONGEST, int(word or WATCH_DEFAULT)))
+        except ValueError:
+            self.send(m.chat_id, "Send /watch, /watch 5 (minutes, up to 30) or /watch off.", m.user_id)
+            return
+        if self._grab_screen("telegram") is None:
+            self.send(m.chat_id, "Screen pictures need desktop control, which is not available here.", m.user_id)
+            return
+        if self._watch_stop is not None:
+            self._watch_stop.set()  # one watch at a time: the new one replaces the old
+        stop = self._watch_stop = threading.Event()
+        self.ctx.audit.record("telegram.watch", actor=actor, source="telegram", details={"minutes": minutes})
+        self.send(m.chat_id, f"👁 Watching the screen for {minutes} minute(s): a picture every "
+                             f"{self.watch_every:g} seconds. /watch off stops it.", m.user_id)
+
+        def run():
+            ends = time.monotonic() + minutes * 60
+            shot = 0
+            while time.monotonic() < ends and not stop.is_set() and not self._stop.is_set():
+                path = self._grab_screen("telegram")
+                if path is not None:
+                    shot += 1
+                    left = max(0, int((ends - time.monotonic()) / 60))
+                    self.send_file(m.chat_id, path, f"Screen {shot} · {left} min left", m.user_id)
+                if stop.wait(self.watch_every):
+                    break
+            if not stop.is_set():
+                self.send(m.chat_id, "👁 Finished watching.", m.user_id)
+            stop.set()
+
+        threading.Thread(target=run, name="deskagent-watch", daemon=True).start()
+
+    RECIPES_KEY = "telegram.recipes"
+
+    def _recipe(self, m: Incoming, user, msg_id: int, rest: str, actor: str) -> None:
+        """Saved jobs you run again by name (13.0). /recipe save NAME <job> · /recipe NAME · /recipe remove NAME ·
+        /recipes. A recipe is only your own words saved: running it is the same as sending them again."""
+        recipes: dict = dict(self.ctx.preferences.get(self.RECIPES_KEY, {}) or {})
+        words = rest.split(maxsplit=2)
+        verb = words[0].lower() if words else ""
+        if not verb:
+            if not recipes:
+                self.send(m.chat_id, "No recipes yet. Save one: /recipe save weekly-report <what to do>. Then run "
+                                     "it with /recipe weekly-report.", m.user_id)
+                return
+            lines = [f"• {name}: {text[:90]}" for name, text in sorted(recipes.items())]
+            self.send(m.chat_id, "Your recipes (/recipe NAME runs one):\n" + "\n".join(lines), m.user_id)
+            return
+        if verb in ("export", "starters", "starter", "install") and self.recipe_more(m, user, words, actor):
+            return
+        if verb in ("save", "add"):
+            if len(words) < 3 or not RECIPE_NAME.match(words[1]):
+                self.send(m.chat_id, "Send /recipe save NAME <what to do> (NAME: letters, digits and dashes).",
+                          m.user_id)
+                return
+            if len(recipes) >= MAX_RECIPES and words[1].lower() not in recipes:
+                self.send(m.chat_id, f"You have {MAX_RECIPES} recipes already; remove one first.", m.user_id)
+                return
+            recipes[words[1].lower()] = words[2].strip()[:4000]
+            self.ctx.preferences.set(self.RECIPES_KEY, recipes, actor)
+            self.send(m.chat_id, f"Saved the recipe “{words[1].lower()}”. Run it any time with /recipe "
+                                 f"{words[1].lower()}.", m.user_id)
+            return
+        if verb in ("remove", "delete", "forget"):
+            name = words[1].lower() if len(words) > 1 else ""
+            if recipes.pop(name, None) is None:
+                self.send(m.chat_id, f"There is no recipe called “{name}”. /recipes lists them.", m.user_id)
+                return
+            self.ctx.preferences.set(self.RECIPES_KEY, recipes, actor)
+            self.send(m.chat_id, f"Removed the recipe “{name}”.", m.user_id)
+            return
+        text = recipes.get(verb)
+        if text is None:
+            self.send(m.chat_id, f"There is no recipe called “{verb}”. /recipes lists them.", m.user_id)
+            return
+        extra = " ".join(words[1:]).strip()
+        self._new_task(m, user, msg_id, text + (f"\n\nFor this run: {extra}" if extra else ""), "auto")
+
     def _finish_shots(self, m: Incoming, rest: str, actor: str) -> None:
         choice = rest.strip().lower()
         if choice not in ("on", "off"):
@@ -1096,6 +1217,22 @@ class TelegramBot:
         self.send(m.chat_id, f"Task #{task.id}: the demo. Hands off the mouse for about 2 minutes: File Explorer "
                              "opens and closes with the cursor, then a note is typed in Notepad and saved. No AI "
                              "service is used, so this tests only the mouse and keyboard.", m.user_id, task.id)
+        if self.engine is not None and hasattr(self.engine, "wake"):
+            self.engine.wake()
+
+    def _selftest(self, m: Incoming, user, msg_id) -> None:
+        from deskagent.ai.selftest import selftest_instruction
+
+        task = self.ctx.tasks.create_task(selftest_instruction(), "telegram", title="DeskAgent self-test (no AI)",
+                                          requested_by=f"{ACTOR_PREFIX}:{m.user_id}", telegram_user_ref=user.id,
+                                          on_screen=True)
+        with self.ctx.db.connection() as conn:
+            conn.execute("UPDATE telegram_messages SET task_id = ? WHERE id = ?", (task.id, msg_id))
+        self.send(m.chat_id, f"Task #{task.id}: the self-test. Hands off for about 5 minutes: a note is typed in "
+                             "Notepad and then replaced, a Python file is typed in VS Code and run in the terminal, "
+                             "and a small table is typed in Excel and saved. Each check is reported separately, so "
+                             "you see exactly which app needs attention on this PC. No AI service is used.",
+                  m.user_id, task.id)
         if self.engine is not None and hasattr(self.engine, "wake"):
             self.engine.wake()
 
@@ -1337,6 +1474,14 @@ class TelegramBot:
     def _on_result(self, event) -> None:
         task_id = event.payload.get("task_id")
         target = self.users.chat_for_task(task_id) if task_id else None
+        try:
+            self._send_result(event, task_id, target)
+        finally:
+            if task_id:
+                self.after_result(task_id, bool(event.payload.get("ok")), event.payload.get("summary") or "",
+                                  target[0] if target else None, target[1] if target else None)
+
+    def _send_result(self, event, task_id, target) -> None:
         if target is None:
             return
         chat_id, user_id = target

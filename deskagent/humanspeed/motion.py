@@ -211,13 +211,19 @@ class HumanInput:
             self.activity.end()
 
     # ── keyboard ──
-    def type(self, text: str) -> None:
+    def type(self, text: str, guard: Callable[[], bool] | None = None) -> int:
+        """Type key by key. ``guard`` is checked before every key (6.0): when it says no (the window lost the
+        keyboard) typing stops before that key. Returns how many characters were typed."""
+        text = text.replace("\r\n", "\n")
         self.activity.begin()
         try:
-            for char in text.replace("\r\n", "\n"):
+            for count, char in enumerate(text):
                 self._wait_if_paused()
+                if guard is not None and not guard():
+                    return count
                 self.desktop.type_text(char, 0.0)
                 self.token.sleep(self.params.key_delay(char, self.rng))
+            return len(text)
         finally:
             self.activity.end()
 

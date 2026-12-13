@@ -316,6 +316,32 @@ class ExcelActionArgs(ToolArgs):
     text: str = Field("", max_length=31, description="For rename_sheet: the sheet's new name")
 
 
+def office_language() -> str | None:
+    """Office's menu language (e.g. "en-us", "fr-fr", "sw-ke") from the registry, or None if it cannot be read."""
+    import sys
+
+    if sys.platform != "win32":
+        return None
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                            r"Software\Microsoft\Office\16.0\Common\LanguageResources") as key:
+            return str(winreg.QueryValueEx(key, "UILanguageTag")[0]).lower()
+    except OSError:
+        return None
+
+
+def ribbon_letters_ok(language: str | None = None) -> None:
+    """The ribbon's letters (Alt, H, O, R…) are those of English Excel. In another language they differ, so those
+    actions are refused with the way round (7.0: Excel in any language)."""
+    language = office_language() if language is None else language
+    if language and not language.startswith("en"):
+        raise EnvironmentProblem(f"Excel's menus are in {language}, and this action uses the English ribbon letters. "
+                                 "Use desktop.click_described to click the ribbon button by what it shows, or an "
+                                 "action that uses Ctrl keys (bold, filter, table, chart, formula, fill down).")
+
+
 class ExcelAction(Tool):
     name = "desktop.excel_action"
     risk = "write"
@@ -350,6 +376,7 @@ class ExcelAction(Tool):
             elif args.action == "rename_sheet":
                 if not args.text.strip() or any(c in args.text for c in '\\/?*[]:'):
                     raise EnvironmentProblem("Give the sheet a name without \\ / ? * [ ] : (up to 31 characters).")
+                ribbon_letters_ok()
                 press_into(ctx, window, ["alt"])
                 human.type("hor")  # Home → Format → Rename Sheet
                 human.settle(window.rect)
@@ -360,6 +387,7 @@ class ExcelAction(Tool):
                 if how == "keys":
                     press_into(ctx, window, list(what))
                 else:  # the ribbon's key tips: Alt, then the letters shown on the ribbon
+                    ribbon_letters_ok()
                     press_into(ctx, window, ["alt"])
                     human.type(what)
             human.settle(window.rect)

@@ -71,6 +71,11 @@ class LiveDesktopPage(QWidget):
                                  "saved. Tests only the mouse and keyboard.")
         self.demo_btn.clicked.connect(self.run_demo)
         buttons.addWidget(self.demo_btn)
+        self.selftest_btn = QPushButton("Run the self-test")
+        self.selftest_btn.setToolTip("About 5 minutes, no AI: Notepad (type, then replace), VS Code, the terminal and "
+                                     "Excel are each checked on this PC and reported one by one.")
+        self.selftest_btn.clicked.connect(self.run_selftest)
+        buttons.addWidget(self.selftest_btn)
         buttons.addStretch()
         status.body.addLayout(buttons)
         self.active_window = self.fields["window"]
@@ -175,6 +180,16 @@ class LiveDesktopPage(QWidget):
         if self.engine is not None and hasattr(self.engine, "wake"):
             self.engine.wake()
         self.control_status.set_status(f"Demo queued as task #{task.id}: hands off the mouse for 2 minutes.",
+                                       "success")
+
+    def run_selftest(self) -> None:
+        from deskagent.ai.selftest import selftest_instruction
+
+        task = self.ctx.tasks.create_task(selftest_instruction(), "desktop", title="DeskAgent self-test (no AI)",
+                                          on_screen=True)
+        if self.engine is not None and hasattr(self.engine, "wake"):
+            self.engine.wake()
+        self.control_status.set_status(f"Self-test queued as task #{task.id}: hands off for about 5 minutes.",
                                        "success")
 
     def take_control(self) -> None:

@@ -273,6 +273,10 @@ class TypingWindows(HumanWindows):
         FakeDesktop.press(self, keys)
         if keys == ["ctrl", "n"] and "Notepad" in title:
             window["text"] = ""
+        elif keys == ["ctrl", "s"] and "Notepad" in title and window.get("path"):
+            Path(window["path"]).write_text(window["text"], encoding="utf-8")  # an opened file saved in place
+        elif keys == ["delete"] and self._select_all:
+            window["text"], self._select_all = "", False
         elif keys == ["ctrl", "shift", "s"]:
             self.notepad = self.active
             self.add_window("Save as", "notepad.exe")
@@ -297,8 +301,8 @@ class TypingWindows(HumanWindows):
 
 def test_screen_mode_types_a_file_key_by_key(ctx, home):  # noqa: F811
     code = "print('hello')\nfor i in range(3):\n    print(i)\n"
-    target = ctx.settings.resolved_workspace_dir / "demo" / "app" / "hello.py"
-    llm = ScriptedLLM(plan(("Type hello.py", "desktop.write_file", {"path": str(target), "content": code,
+    target = ctx.settings.resolved_workspace_dir / "demo" / "app" / "hello.txt"  # code files go to VS Code (5.0.2)
+    llm = ScriptedLLM(plan(("Type hello.txt", "desktop.write_file", {"path": str(target), "content": code,
                                                                      "app": "notepad"})),
                       "Typed hello.py on screen.")
     fake = TypingWindows()
@@ -909,6 +913,63 @@ def test_editor_auto_indent_never_doubles_the_indentation(ctx, home):  # noqa: F
     done = engine.run_task(ctx.tasks.create_task("write db.py", "desktop", on_screen=True).id)
     assert done.status == TaskStatus.COMPLETED, done.error_message
     assert (project / "db.py").read_text() == code
+
+
+def test_replacing_in_notepad_types_over_the_opened_file_not_save_as(ctx, home):  # noqa: F811
+    """5.0.2 (task #82): replacing a file through Save As left the old README on disk. An existing file is opened
+    and typed over, and the save is checked on disk."""
+    target = ctx.settings.resolved_workspace_dir / "notes" / "b.txt"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("old text", encoding="utf-8")
+    llm = ScriptedLLM(plan(("Replace", "desktop.write_file", {"path": str(target), "content": "new text",
+                                                              "app": "notepad"})), "Done.")
+    fake = TypingWindows()
+    engine = AgentEngine(ctx, llm_factory=lambda: llm, desktop=fake, home=home, policy=default_policy(
+        home, ctx.settings.resolved_workspace_dir, ctx.settings.resolved_data_dir))
+    engine._get_approval = lambda *a, **k: None
+    done = engine.run_task(ctx.tasks.create_task("replace b", "desktop", on_screen=True).id)
+    assert done.status == TaskStatus.COMPLETED, done.error_message
+    assert target.read_text() == "new text"
+    assert ("press", ("ctrl", "shift", "s")) not in fake.log and ("press", ("ctrl", "s")) in fake.log
+
+
+def test_the_save_as_box_in_front_is_not_taken_for_the_replace_question():
+    """Task #82: Alt+Y went to the Save As box (it was the app's window in front), the real "replace it?" came
+    later and was never answered, so the old README stayed on disk while the step looked saved."""
+    from types import SimpleNamespace
+
+    from deskagent.tools import visible_files as vf
+    from tests.fakes import FakeDesktop
+
+    desk = FakeDesktop()
+    owner = desk.add_window("README.md - Notepad", "notepad.exe")
+    box = desk.add_window("Save as", "notepad.exe")
+    ctx = SimpleNamespace(desktop=desk, token=SimpleNamespace(sleep=lambda _s: None))
+    owner_info = next(w for w in desk.list_windows() if w.handle == owner)
+    assert vf._dialog(ctx, owner_info, vf.REPLACE_WORDS, steps=1, strict=True, not_these=(box,)) is None
+    assert vf._dialog(ctx, owner_info, vf.REPLACE_WORDS, steps=1) is not None  # the old, loose way took it
+    confirm = desk.add_window("Confirm Save As", "notepad.exe")
+    found = vf._dialog(ctx, owner_info, vf.REPLACE_WORDS, steps=1, strict=True, not_these=(box,))
+    assert found is not None and found.handle == confirm
+
+
+def test_code_files_go_to_vs_code_even_when_notepad_is_named(monkeypatch, ctx, home):  # noqa: F811
+    from deskagent.tools import visible_files as vf
+
+    seen = []
+    monkeypatch.setattr(vf, "type_file_in_vscode", lambda c, t, content, **k: (seen.append(t), t.write_text(content)))
+    monkeypatch.setattr(vf, "type_file_in_notepad", lambda *a, **k: (_ for _ in ()).throw(AssertionError("notepad")))
+    target = ctx.settings.resolved_workspace_dir / "proj" / "tests" / "test_a.py"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    llm = ScriptedLLM(plan(("Write", "desktop.write_file", {"path": str(target), "content": "x = 1\n",
+                                                            "app": "notepad"})), "Done.")
+    engine = AgentEngine(ctx, llm_factory=lambda: llm, desktop=TypingWindows(), home=home, policy=default_policy(
+        home, ctx.settings.resolved_workspace_dir, ctx.settings.resolved_data_dir))
+    done = engine.run_task(ctx.tasks.create_task("write test_a", "desktop", on_screen=True).id)
+    assert done.status == TaskStatus.COMPLETED, done.error_message
+    assert seen == [target]
+    step = ctx.tasks.get_steps(done.id)[0] if hasattr(ctx.tasks, "get_steps") else None
+    assert step is None or "VS Code" in (step.observation or "")
 
 
 def test_a_file_this_task_made_can_be_retyped_without_asking(ctx, home):  # noqa: F811
