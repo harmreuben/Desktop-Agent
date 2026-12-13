@@ -41,10 +41,10 @@ def test_review_option_sets_review_mode_and_cursor_in_the_gap(window):
     assert chat.input.textCursor().position() == len("Review the project ")
 
 
-def test_console_menu_lists_every_option_and_handles_bad_input(window):
+def test_every_option_has_a_card_and_bad_input_is_explained(window):
     start = window.pages["start"]
     for option in QUICK_STARTS:
-        assert f"[{option.key}] {option.label}" in start.menu.text()
+        assert start.buttons[option.key].accessibleName() == option.label and option.blurb
     assert not start.choose("42") and "not an option" in start.reply.text()
     assert start.buttons["8"].isEnabled()
     assert start.choose("7") and window.current_key() == "tasks"
@@ -56,7 +56,7 @@ def test_pace_changes_the_active_speed_profile(window, ctx):
     start = window.pages["start"]
     start.pace.setCurrentIndex(start.pace.findData("fast"))
     assert SpeedRepository(ctx.db).active().name == "fast"
-    assert "Fast" in start.console_head.text()
+    assert "Fast" in start.pace_chip.text()
 
 
 def test_header_shows_session_and_provider(window, ctx):
@@ -162,3 +162,11 @@ def test_checklist_and_update_scripts_ship_with_the_project():
     assert "-m desktop" in checklist and "cursor_accuracy.py" in checklist and "doctor" in checklist
     update = (root / "scripts" / "update.ps1").read_text()
     assert "robocopy" in update and "did not arrive" in update and "$env:TEMP" in update  # never half-updated
+
+
+def test_words_typed_in_the_command_bar_go_to_chat_ready_to_send(window):
+    start = window.pages["start"]
+    start.input.setText("Open Excel and total the rent for December")
+    start.input.returnPressed.emit()
+    assert window.current_key() == "chat"
+    assert window.pages["chat"].input.toPlainText() == "Open Excel and total the rent for December"

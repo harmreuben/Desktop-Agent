@@ -57,7 +57,7 @@ def test_dashboard_buttons_navigate(window):
     window.navigate("dashboard")
     from PySide6.QtWidgets import QPushButton
 
-    buttons = {b.text(): b for b in window.pages["dashboard"].findChildren(QPushButton)}
+    buttons = {b.accessibleName() or b.text(): b for b in window.pages["dashboard"].findChildren(QPushButton)}
     buttons["Change speed"].click()
     assert window.current_key() == "speed"
 
@@ -450,7 +450,7 @@ def test_dashboard_engine_status(qapp, ctx, yes, tmp_path):
     engine.start()
     try:
         dash.refresh()
-        assert "Engine running" in dash.agent_status.text()
+        assert "Ready" in dash.agent_status.text() and dash.agent_status.tone == "success"
     finally:
         engine.stop()
         w.timer.stop()

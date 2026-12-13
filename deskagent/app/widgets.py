@@ -7,7 +7,7 @@ from collections.abc import Callable
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
-    QAbstractItemView, QFrame, QHeaderView, QLabel, QMessageBox, QTableWidget,
+    QAbstractItemView, QFrame, QHBoxLayout, QHeaderView, QLabel, QMessageBox, QTableWidget,
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
@@ -42,15 +42,66 @@ class StatusLabel(QLabel):
 
 
 class Card(QFrame):
-    def __init__(self, title: str, parent: QWidget | None = None) -> None:
+    """A rounded panel with a small capital heading; ``icon`` (a name from app.icons) goes before the heading."""
+
+    link = None
+
+    def __init__(self, title: str, parent: QWidget | None = None, icon: str | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("card")
         self.body = QVBoxLayout(self)
-        self.body.setContentsMargins(16, 14, 16, 16)
+        self.body.setContentsMargins(20, 16, 20, 18)
         self.body.setSpacing(8)
+        self.header = QHBoxLayout()
+        self.header.setSpacing(8)
+        if icon:
+            from deskagent.app.icons import pixmap
+            from deskagent.app.theme import current_colors
+
+            mark = QLabel()
+            mark.setPixmap(pixmap(icon, current_colors()["muted"], 15))
+            self.header.addWidget(mark)
         heading = QLabel(title.upper())
         heading.setObjectName("cardTitle")
-        self.body.addWidget(heading)
+        self.header.addWidget(heading)
+        self.header.addStretch()
+        self.body.addLayout(self.header)
+
+    def add_action(self, widget: QWidget) -> None:
+        """A small control at the right of the heading (e.g. a ghost button)."""
+        self.header.addWidget(widget)
+
+
+class Tile(QFrame):
+    """A number that matters, large, with what it counts under it."""
+
+    def __init__(self, label: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("tile")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 16, 20, 16)
+        layout.setSpacing(2)
+        self.value = QLabel("–")
+        self.value.setObjectName("kpiValue")
+        self.label = QLabel(label)
+        self.label.setObjectName("kpiLabel")
+        self.note = QLabel()
+        self.note.setObjectName("subtle")
+        layout.addWidget(self.value)
+        layout.addWidget(self.label)
+        layout.addWidget(self.note)
+
+    def set(self, value: object, note: str = "", tone: str | None = None) -> None:
+        self.value.setText(str(value))
+        self.note.setText(note)
+        self.value.setProperty("tone", tone or "")
+        repolish(self.value)
+
+
+def pill(text: str = "") -> QLabel:
+    label = QLabel(text)
+    label.setObjectName("pill")
+    return label
 
 
 def page_header(title: str, subtitle: str) -> QWidget:
@@ -83,7 +134,12 @@ def make_table(headers: list[str], stretch: int | None = None) -> QTableWidget:
     table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
     table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
     table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-    table.setAlternatingRowColors(True)
+    table.setAlternatingRowColors(False)
+    table.setShowGrid(False)
+    table.setWordWrap(False)
+    table.verticalHeader().setDefaultSectionSize(38)
+    table.horizontalHeader().setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+    table.horizontalHeader().setHighlightSections(False)
     table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
     if stretch is None:
         table.horizontalHeader().setStretchLastSection(True)

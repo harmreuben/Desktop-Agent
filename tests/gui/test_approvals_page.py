@@ -56,7 +56,7 @@ def test_window_comes_forward_on_request(qapp, ctx, yes, tmp_path):
         engine.approvals.request(ctx.tasks.create_task("t", "desktop").id, "external", "Send it")
         qapp.processEvents()
         assert window.current_key() == "approvals"
-        row = [k for k, _ in __import__("deskagent.app.main_window", fromlist=["PAGES"]).PAGES].index("approvals")
+        row = window.nav_row("approvals")
         assert window.nav.item(row).text() == "Approvals (1)"
         engine.approvals.decide(engine.approvals.pending()[0].id, False, actor="me", channel="desktop")
         qapp.processEvents()

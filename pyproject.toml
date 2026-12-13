@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "deskagent"
-version = "20.0.0"
+version = "20.0.2"
 description = "Universal AI Desktop Automation Agent for Windows"
 requires-python = ">=3.11"
 readme = "README.md"

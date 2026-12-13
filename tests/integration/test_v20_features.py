@@ -383,3 +383,65 @@ def test_excel_ribbon_letters_are_refused_in_another_language():
     ribbon_letters_ok("")
     with pytest.raises(EnvironmentProblem, match="fr-fr.*click_described"):
         ribbon_letters_ok("fr-fr")
+
+
+# ───────────── from self-test #83 on the main PC ─────────────
+def test_excel_start_screen_is_left_for_a_blank_workbook_before_typing(home, tmp_path):  # noqa: F811
+    from deskagent.tools.visible_files import TypeTable
+    from tests.fakes import FakeDesktop
+
+    class StartScreen(FakeDesktop):
+        def press(self, keys):
+            super().press(keys)
+            window = self.windows.get(self.active)
+            if window and window["title"] == "Excel" and list(keys) == ["escape"]:
+                window["title"] = "Book1 - Excel"
+
+    fake = StartScreen()
+    fake.add_window("Excel", "excel.exe")
+    ctx = _tool_ctx(home, tmp_path, desktop=fake)
+    result = TypeTable().run(TypeTable().parse_args({"window_title": "Excel", "rows": [["Item", "Amount"]]}), ctx)
+    assert "Book1 - Excel" in result.observation
+    keys = [entry[1] for entry in fake.log if entry[0] == "press"]
+    assert keys.index(("escape",)) < keys.index(("tab",))      # out of the start screen before any cell
+
+
+def test_excel_stuck_on_its_start_screen_types_nothing(home, tmp_path, monkeypatch):  # noqa: F811
+    from deskagent.tools import visible_files as vf
+    from tests.fakes import FakeDesktop
+
+    monkeypatch.setattr(vf, "_wait_for_document", lambda ctx, owner: owner)
+    fake = FakeDesktop()
+    fake.add_window("Excel", "excel.exe")
+    with pytest.raises(EnvironmentProblem, match="start screen"):
+        vf.TypeTable().run(vf.TypeTable().parse_args({"window_title": "Excel", "rows": [["a"]]}),
+                           _tool_ctx(home, tmp_path, desktop=fake))
+    assert not any(entry[0] == "type" for entry in fake.log)
+
+
+def test_vs_code_text_in_an_old_unsaved_file_is_never_saved(home, tmp_path):  # noqa: F811
+    from deskagent.tools import visible_files as vf
+    from tests.fakes import FakeDesktop
+
+    fake = FakeDesktop()
+    handle = fake.add_window("● import os • Untitled-2 - Visual Studio Code", "code.exe")
+    ctx = _tool_ctx(home, tmp_path, desktop=fake)
+    window = next(w for w in fake.list_windows() if w.handle == handle)
+    code = "total = sum(range(1, 11))\nprint(total)\n"
+    with pytest.raises(EnvironmentProblem, match="another unsaved file"):
+        vf._typed_into_this_file(ctx, window, code)
+    assert vf._wait_for_clean_untitled(ctx, window, seconds=0) is None    # a changed old file is not "new"
+    fake.windows[handle]["title"] = "● total = sum(range(1, 11)) • Untitled-3 - Visual Studio Code"
+    assert vf._typed_into_this_file(ctx, window, code).title.startswith("● total")
+    fake.windows[handle]["title"] = "● Untitled-3 - selftest - Visual Studio Code"   # names, not first lines
+    assert vf._typed_into_this_file(ctx, window, code) is not None
+    fake.windows[handle]["title"] = "Untitled-3 - selftest - Visual Studio Code"
+    assert vf._wait_for_clean_untitled(ctx, window, seconds=0) is not None
+
+
+def test_the_self_test_checks_python_in_the_terminal_on_its_own():
+    from deskagent.ai.selftest import checks
+
+    names = [c[0] for c in checks("1")]
+    assert names.index("Terminal: Python answers") < names.index("Terminal: run the VS Code file")
+    assert checks("1")[names.index("Terminal: Python answers")][2]["command"] == ["python", "--version"]

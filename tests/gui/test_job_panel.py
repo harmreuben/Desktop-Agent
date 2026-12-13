@@ -19,10 +19,10 @@ def test_the_current_job_is_shown_live(qapp, ctx):
     engine = SimpleNamespace(current_task=task.id, job_started=time.monotonic() - 15 * 60, job_asked=60.0,
                              _problems=problems, paused=False, running=True, pause_reason=None)
     page = DashboardPage(ctx, lambda name: None, engine=engine)
-    assert page.job_title.text().startswith(f"Task #{task.id}")
+    assert page.job_eyebrow.text().endswith(f"TASK #{task.id}") and page.job_title.text() == task.title
     assert 24 <= page.job_progress.value() <= 26 and "15 of 60 minutes" in page.job_time.text()
     assert [page.job_steps.item(i).text() for i in range(2)] == ["✓ Write store.py", "✗ Run the tests"]
-    assert "#1 Run the tests" in page.job_problems.text()
+    assert "#1  Run the tests" in page.job_problems.text()
     engine.current_task = None
     page.refresh()
     assert page.job_title.text() == "Nothing running" and page.job_steps.count() == 0

@@ -356,6 +356,9 @@ class ExcelAction(Tool):
         window = find_window(ctx, args.window_title)
         if window.process.lower() != "excel.exe":
             raise EnvironmentProblem(f"“{window.title}” is not Excel.")
+        from deskagent.tools.visible_files import leave_start_screen
+
+        window = leave_start_screen(ctx, window)
         with _control(ctx):
             window = activate(ctx, window)
             human = _human(ctx, window.process)

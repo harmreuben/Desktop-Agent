@@ -10,6 +10,7 @@ already exists needs the user's approval.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Literal
 
@@ -145,6 +146,29 @@ def _wait_for_document(ctx: ToolContext, owner: WindowInfo) -> WindowInfo:
     return _wait_for(ctx, ready, steps=60) or owner  # up to 15 seconds
 
 
+def on_start_screen(window: WindowInfo) -> bool:
+    return window.process.lower() in OFFICE_PROCESSES and window.title.strip().lower() in START_SCREEN_TITLES
+
+
+def leave_start_screen(ctx: ToolContext, window: WindowInfo) -> WindowInfo:
+    """Excel opened from Start shows its start screen (title just "Excel"): nothing typed there lands in a
+    workbook (self-test #83: the table "typed", then Save As could not open). Esc opens a blank workbook; if it
+    does not, Ctrl+N. If it is still the start screen, nothing is typed and the step says so."""
+    if not on_start_screen(window):
+        return window
+    from deskagent.tools.visible_open import activate, press_into
+
+    for keys in (["escape"], ["ctrl", "n"]):
+        with _control(ctx):
+            window = activate(ctx, window)
+            press_into(ctx, window, keys)
+        ready = _wait_for_document(ctx, window)
+        if not on_start_screen(ready):
+            return ready
+    raise EnvironmentProblem(f"{window.title} is still on its start screen (no blank document opened), so nothing "
+                             "was typed. Click Blank workbook (or Blank document) with desktop.click_text first.")
+
+
 def type_into_save_box(ctx: ToolContext, owner: WindowInfo, target: Path, open_keys: list[str],
                        overwrite: bool) -> None:
     """Open the app's Save As box with ``open_keys`` and type the full path, the way a person does."""
@@ -157,7 +181,8 @@ def type_into_save_box(ctx: ToolContext, owner: WindowInfo, target: Path, open_k
     box = _box_already_open(ctx, owner, words)
     if box is None:
         press_into(ctx, owner, open_keys)
-        box = _dialog(ctx, owner, words, steps=24)  # six seconds
+        # VS Code's Save As box can take over ten seconds the first time it opens (self-test #83)
+        box = _dialog(ctx, owner, words, steps=64 if owner.process.lower() == "code.exe" else 24)
         if box is None:
             # The app may have been busy and ignored the key (a file being created, a start screen leaving). Look
             # once more, then press the same keys one more time and wait longer.
@@ -336,6 +361,41 @@ def type_code_lines(ctx: ToolContext, window, content: str) -> None:
                 continue
         if line:
             type_into(ctx, window, line)
+
+
+DIRTY_MARKS = ("●", "*", "•")
+
+
+def _wait_for_clean_untitled(ctx: ToolContext, window, seconds: float = 4.0):
+    """The new file VS Code just made: "Untitled-N" in the title and not marked as changed. VS Code brings back
+    unsaved files from earlier sessions; one of them in front ("● import os • Untitled-2", self-test #83 and the
+    wrong __init__.py in task #82) is not the new file, and typing into it would mix old text with new."""
+    desktop = _desktop(ctx)
+    for _ in range(int(seconds / 0.25) + 1):
+        current = next((w for w in desktop.list_windows() if w.handle == window.handle), None)
+        if current is not None and "untitled" in current.title.lower() \
+                and not current.title.lstrip().startswith(DIRTY_MARKS):
+            return current
+        ctx.token.sleep(0.25)
+    return None
+
+
+def _typed_into_this_file(ctx: ToolContext, window, content: str):
+    """VS Code names an unsaved file after its first line. If the title shows another first line, the text went
+    into a different unsaved file: stop before saving it anywhere."""
+    first = next((line.strip() for line in content.replace("\r\n", "\n").split("\n") if line.strip()), "")
+    current = next((w for w in _desktop(ctx).list_windows() if w.handle == window.handle), window)
+    title = current.title.lower()
+    if not first or "untitled" not in title:
+        return current
+    label = title.split("untitled", 1)[0].strip(" ●*•-—")  # VS Code shows an unsaved file's first line here
+    words = [w for w in re.findall(r"[a-z0-9_]{3,}", first.lower())][:2]
+    if label and words and not all(w in label for w in words):
+        raise EnvironmentProblem(f"VS Code's unsaved file is “{current.title[:80]}”, which does not start with "
+                                 f"what was typed (“{first[:40]}”): the text went into another unsaved file. "
+                                 "Nothing was saved. Close VS Code's old unsaved files (Don't Save if they are "
+                                 "not needed) and try again.")
+    return current
 
 
 def _wait_for_title(ctx: ToolContext, window, word: str, seconds: float = 4.0):
@@ -526,14 +586,14 @@ def _type_new_file_in_vscode(ctx: ToolContext, target: Path, content: str) -> No
         press_into(ctx, window, ["ctrl", "1"])
         press_into(ctx, window, ["ctrl", "n"])
         human.settle(window.rect)
-        window = _wait_for_title(ctx, window, "untitled")
+        window = _wait_for_clean_untitled(ctx, window)
         if window is None:
-            raise EnvironmentProblem("VS Code did not open a new file (its keyboard focus is somewhere else, e.g. "
-                                     "the chat panel), so nothing was typed. Close VS Code's chat panel and try "
-                                     "again.")
+            raise EnvironmentProblem("VS Code did not open a new, empty file (its keyboard focus is somewhere else, "
+                                     "or an old unsaved file came to the front), so nothing was typed.")
         _checkpoint(ctx)
         type_code_lines(ctx, window, content)
         _checkpoint(ctx)
+        window = _typed_into_this_file(ctx, window, content)
         type_into_save_box(ctx, window, target, ["ctrl", "s"], overwrite)
         _made(ctx, target)
 
@@ -596,7 +656,7 @@ class TypeTable(Tool):
     Args = TypeTableArgs
 
     def run(self, args: TypeTableArgs, ctx: ToolContext) -> ToolResult:
-        window = find_window(ctx, args.window_title)
+        window = leave_start_screen(ctx, find_window(ctx, args.window_title))
         with _control(ctx):
             from deskagent.tools.visible_open import activate, press_into, type_into
 
@@ -639,6 +699,7 @@ class SaveAs(Tool):
         overwrite = target.exists()
         make_folder_on_screen(ctx, target.parent)
         keys = ["f12"] if process in ("excel.exe", "winword.exe", "powerpnt.exe") else ["ctrl", "shift", "s"]
+        window = leave_start_screen(ctx, window)
         with _control(ctx):
             type_into_save_box(ctx, window, target, keys, overwrite)
         return ToolResult(True, f"Saved {target} on screen.", {"output_path": str(target)})

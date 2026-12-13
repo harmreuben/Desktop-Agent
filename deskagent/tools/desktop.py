@@ -354,6 +354,11 @@ class OpenApp(Tool):
             if key in APPS:
                 window = visible_open.start_app(ctx, key)
                 how = "from Start" if key != "file explorer" else "with Windows+E"
+                from deskagent.tools.visible_files import leave_start_screen, on_start_screen
+
+                if on_start_screen(window):
+                    window = leave_start_screen(ctx, window)  # a blank workbook, not the start screen
+                    how += ", blank document"
             else:
                 window = visible_open.explorer_at(ctx, Path(target))
                 how = "in File Explorer"

@@ -29,6 +29,21 @@ It installs Inno Setup with winget if it's missing. Add `-SkipTests` to build fa
 
 The rest of this README is about running DeskAgent from source.
 
+## What's new in 20.0.2
+
+A more premium look (docs/RELEASE_20_0_2.md). Nothing about what DeskAgent does, or its safety rules, has changed.
+- A calmer graphite theme.
+- A grouped sidebar with icons and a live status.
+- A Start page with a command bar and starting-point cards.
+- A Dashboard with key numbers, the current job as the main card, and coloured recent tasks.
+
+## What's new in 20.0.1
+
+Fixes from the first `/selftest` on the main PC (docs/RELEASE_20_0_1.md):
+- Excel's start screen is left for a blank workbook before anything is typed or saved.
+- Text typed into an old unsaved VS Code file is never saved.
+- The terminal is checked on its own.
+
 ## What's new in 20.0.0
 
 20.0.0 is one complete update from 5.0.1 to 20.0, for Windows (docs/RELEASE_20_0_0.md has a table of each version). Anything that runs on its own stays off until you switch it on.
