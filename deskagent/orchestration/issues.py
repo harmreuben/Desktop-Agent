@@ -103,6 +103,8 @@ class Problem:
     fixed: bool = False
     how: str = ""
     gave_up: str = ""
+    seen_at: int = 0            # the clock of its latest failure (20.0.3)
+    claimed: bool = False       # the AI said "solved another way" but no step showed it
     exc: BaseException | None = field(default=None, repr=False, compare=False)
 
     @property
@@ -120,6 +122,8 @@ class ProblemList:
 
     def __init__(self) -> None:
         self.items: list[Problem] = []
+        self.clock = 0                                 # counts failures and successes, in order
+        self.worked: list[tuple[int, str, str]] = []   # (clock, tool, target) of every step that worked
 
     # ───────── recording ─────────
     def add(self, step: str, tool: str, arguments: dict | None, error: str, kind: str = RETRY,
@@ -130,11 +134,14 @@ class ProblemList:
                     target.startswith("tests=") or (problem.tool == tool and _same_error(problem.error, error))):
                 # every failing run of the same tests is one problem, however it was spelled or whatever it said
                 problem.attempts += 1
+                self.clock += 1
+                problem.seen_at = self.clock
                 if step_id is not None:
                     problem.step_ids.append(step_id)
                 return problem
+        self.clock += 1
         problem = Problem(len(self.items) + 1, step, tool, target, error, kind,
-                          step_ids=[step_id] if step_id is not None else [], exc=exc)
+                          step_ids=[step_id] if step_id is not None else [], seen_at=self.clock, exc=exc)
         self.items.append(problem)
         return problem
 
@@ -142,6 +149,9 @@ class ProblemList:
         """A step worked: problems on the same tool and the same thing (or the same tool with no particular
         thing) count as fixed. Returns the problems this fixed."""
         target = target_of(arguments, tool)
+        self.clock += 1
+        self.worked.append((self.clock, tool, target))
+        self.worked = self.worked[-500:]
         if target.startswith("tests=") and not proves_tests_pass(tool, arguments):
             return []
         fixed = []
@@ -166,12 +176,28 @@ class ProblemList:
         for number in fixed or []:
             problem = self.get(number)
             if problem is not None and problem.open:
-                problem.fixed, problem.how = True, "solved another way"
+                proof = self.proof_for(problem)
+                if proof:
+                    problem.fixed, problem.how = True, f"solved another way: {proof}"
+                else:
+                    problem.claimed = True  # task #87: ten problems "solved another way" that no step had solved
         reasons = gave_up if isinstance(gave_up, dict) else {n: "no other way worked" for n in (gave_up or [])}
         for number, why in reasons.items():
             problem = self.get(int(number))
             if problem is not None and problem.open:
                 problem.gave_up = (why or "no other way worked")[:200]
+
+    def proof_for(self, problem: Problem) -> str:
+        """A step that worked after the problem's last failure and did the same kind of thing: the same tool, or
+        the same file or address. "" when there is none, so the AI's word alone does not close a problem."""
+        if problem.target.startswith("tests="):
+            return ""  # only a passing full test run fixes failing tests (that is checked as steps run)
+        for clock, tool, target in reversed(self.worked):
+            if clock <= problem.seen_at:
+                break
+            if tool == problem.tool or (target and problem.target and near_target(target, problem.target)):
+                return f"a later {tool} step worked"
+        return ""
 
     def get(self, number: int) -> Problem | None:
         return next((p for p in self.items if p.number == number), None)
@@ -195,8 +221,9 @@ class ProblemList:
             lines.append("\n\nFIX-UP PHASE: the rest of the job is done (or the time for fixing has come). Solve these "
                          "problems now, one at a time. For each, first look at why it failed (desktop.look, read the "
                          "file, list the windows), then use a genuinely DIFFERENT approach from before, and check "
-                         "the result. In your JSON add \"fixed\": [numbers] for problems the results show are "
-                         "solved, and \"gave_up\": {\"number\": \"reason\"} for any you cannot solve another way. "
+                         "the result. In your JSON add \"fixed\": [numbers] only for problems a step that WORKED "
+                         "shows are solved (your word alone does not count: a claim with no such step is reported "
+                         "as not solved), and \"gave_up\": {\"number\": \"reason\"} for any you cannot solve another way. "
                          "When none are left, finish (continue_after false).")
         elif retry:
             lines.append("\n\nProblems on the fix-later list (do NOT stop for them): carry on with the parts of the "
@@ -225,6 +252,8 @@ class ProblemList:
             lines = []
             for p in left[:15]:
                 why = {BLOCKED: "not allowed", DECLINED: "you said no or did not answer"}.get(p.kind, p.gave_up)
+                if p.claimed and not why:
+                    why = "the AI said it was solved another way, but no later step shows it"
                 lines.append(f"- #{p.number} {p.step[:120]}: {p.error[:200]}" + (f" ({why})" if why else ""))
             parts.append("Not solved:\n" + "\n".join(lines))
         return "\n\n".join(parts)

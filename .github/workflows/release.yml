@@ -54,7 +54,7 @@ jobs:
 
       - name: Build DeskAgent and its installer
         shell: pwsh
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build_release.ps1 -SkipTests
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build_release.ps1 -SkipTests -OnBuildServer
 
       - name: Source zip and checksums
         shell: pwsh

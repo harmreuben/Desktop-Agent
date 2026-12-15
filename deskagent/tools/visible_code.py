@@ -45,6 +45,12 @@ VSCODE_SETTINGS = {
     "files.eol": "\n",
     "python.analysis.autoIndent": False,          # Pylance indents after a colon on Enter, whatever autoIndent says
     "workbench.editor.languageDetection": False,  # a new file stays plain text while it is typed
+    # 20.1: the title shows the whole path of the file in front, so DeskAgent can tell this project's db.py from
+    # another project's (task #89 typed into the wrong db.py six times), and a save conflict never blocks a save.
+    "window.title": "${dirty}${activeEditorLong}${separator}${rootName}${separator}${appName}",
+    "files.saveConflictResolution": "overwriteFileOnDisk",
+    "editor.formatOnPaste": False,
+    "emmet.showExpandedAbbreviation": "never",
     # Settings for one language beat the general ones above, even from your own user settings or an extension
     # (the Python extension turns formatOnType on for Python; Prettier formats Markdown on save). On the second PC
     # that changed typed files: README.md got blank lines added, store.py lost indentation (task #7). One block

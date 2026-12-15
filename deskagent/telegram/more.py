@@ -50,6 +50,12 @@ class MoreCommands:
             "/teach": lambda: self._teach(m, user, rest, actor),
             "/team": lambda: self._team(m, user, rest, actor),
             "/handoff": lambda: self._handoff(m, user, rest, actor),
+            "/save": lambda: self._save_project(m, user, rest, actor),
+            "/saved": lambda: self._recipe(m, user, msg_id, "", actor),
+            "/lineup": lambda: self._lineup(m, user, rest, actor),
+            "/paste": lambda: self._paste(m, user, rest, actor),
+            "/check": lambda: self._check_project(m, user, msg_id, actor),
+            "/autodiag": lambda: self._autodiag(m, user, rest, actor),
         }
 
     def _ai_client(self):
@@ -570,9 +576,235 @@ class MoreCommands:
         team.write_result(job, ok, summary, task_id)
         self.ctx.preferences.set("team.jobs", jobs, "team")
 
+    # ───────────── 20.0.5: saved projects and the line-up ─────────────
+    def _save_project(self, m, user, rest: str, actor: str) -> None:
+        """/save NAME [task number]: keep a request you sent (by default your latest task) as a saved project, so
+        it can be run again by name, put in the line-up or scheduled. Long prompts need not be sent twice."""
+        from deskagent.sessions import recipes as rc
+
+        if not user.can_approve:
+            raise PermissionDenied("Only accounts that can approve actions may save projects.")
+        words = rest.split()
+        if not words or not rc.NAME.match(words[0]):
+            self.send(m.chat_id, "Send /save NAME to save your latest task as a project (NAME: letters, digits and "
+                                 "dashes, e.g. /save boda-sacco), or /save NAME 86 to save task #86.", m.user_id)
+            return
+        name = words[0].lower()
+        if len(words) > 1:
+            try:
+                task = self.ctx.tasks.get(int(words[1].lstrip("#")))
+            except Exception:  # noqa: BLE001
+                self.send(m.chat_id, f"There is no task {words[1]}.", m.user_id)
+                return
+        else:
+            from deskagent.ai.selftest import is_selftest
+
+            task = next((t for t in self.ctx.tasks.list_tasks(limit=30)
+                         if not is_selftest(t.instruction) and t.source == "telegram"
+                         and not t.title.startswith(("line-up ", "from ", "recipe: ")) and " · day " not in t.title),
+                        None)
+            if task is None:
+                self.send(m.chat_id, "There is no task of yours to save yet: send the project, then /save NAME.",
+                          m.user_id)
+                return
+        self._save_recipe(name, task.instruction[:rc.MAX_TEXT], actor)
+        self.ctx.audit.record("project.saved", actor=actor, source="telegram", details={"name": name,
+                                                                                         "task": task.id})
+        self.send(m.chat_id, f"💾 Saved task #{task.id} as the project “{name}” ({len(task.instruction)} characters: "
+                             f"{task.instruction[:80]}…).\nRun it: /recipe {name} · add it to the line-up: /lineup add "
+                             f"{name} · schedule it: /schedule add daily 21:00 project {name}", m.user_id)
+
+    def _lineup_state(self) -> tuple[list[str], dict]:
+        from deskagent.sessions import lineup as lu
+
+        prefs = self.ctx.preferences
+        items = [str(x) for x in (prefs.get(lu.ITEMS_KEY, []) or [])]
+        state = dict(lu.empty_state(), **(prefs.get(lu.STATE_KEY, {}) or {}))
+        return items, state
+
+    def _lineup_save(self, items: list[str], state: dict, actor: str) -> None:
+        from deskagent.sessions import lineup as lu
+
+        self.ctx.preferences.set(lu.ITEMS_KEY, items, actor)
+        self.ctx.preferences.set(lu.STATE_KEY, state, actor)
+
+    def _lineup(self, m, user, rest: str, actor: str) -> None:
+        from deskagent.sessions import lineup as lu
+
+        recipes = dict(self.ctx.preferences.get(self.RECIPES_KEY, {}) or {})
+        items, state = self._lineup_state()
+        verb, _, more = rest.strip().partition(" ")
+        verb = verb.lower()
+        if verb and not user.can_approve:
+            raise PermissionDenied("Only accounts that can approve actions may change or start the line-up.")
+        if verb == "add":
+            names = [n.lower() for n in more.split()]
+            unknown = [n for n in names if n not in recipes]
+            if not names or unknown:
+                self.send(m.chat_id, (f"No saved project called {', '.join(unknown)}. " if unknown else "") +
+                          "Send /lineup add NAME (save it first with /save NAME). Saved projects: /saved", m.user_id)
+                return
+            if len(items) + len(names) > lu.MAX_ITEMS:
+                raise PermissionDenied(f"The line-up holds {lu.MAX_ITEMS} projects at most.")
+            items += names
+        elif verb in ("remove", "delete"):
+            try:
+                index = int(more.strip().lstrip("#")) - 1
+                if state.get("active") and index == state.get("index"):
+                    raise PermissionDenied("That project is running now; /lineup stop first, or cancel its task.")
+                items.pop(index)
+            except (ValueError, IndexError):
+                self.send(m.chat_id, "Send /lineup remove N with the number shown in /lineup.", m.user_id)
+                return
+            state["done"] = []
+            state["index"] = 0
+        elif verb == "clear":
+            if state.get("active"):
+                raise PermissionDenied("The line-up is running; /lineup stop first.")
+            items, state = [], lu.empty_state()
+        elif verb == "start":
+            self._save_lineup_chat(state, m)
+            self._lineup_save(items, state, actor)
+            note = self.lineup_start(actor)
+            self.send(m.chat_id, note, m.user_id)
+            return
+        elif verb == "stop":
+            state["active"] = False
+            self._lineup_save(items, state, actor)
+            running = f" Task #{state['task_id']} carries on; nothing starts after it." if state.get("task_id") else ""
+            self.send(m.chat_id, "⏹ Line-up stopped." + running + " /lineup start carries on from there.", m.user_id)
+            return
+        elif verb:
+            self.send(m.chat_id, lu.describe(items, state, recipes), m.user_id)
+            return
+        self._lineup_save(items, state, actor)
+        self.send(m.chat_id, lu.describe(items, state, recipes), m.user_id)
+
+    @staticmethod
+    def _save_lineup_chat(state: dict, m) -> None:
+        state["chat_id"], state["user_id"] = m.chat_id, m.user_id
+
+    def lineup_start(self, actor: str = "lineup") -> str:
+        """Start (or carry on with) the line-up: the next project that has not run in this round."""
+        from deskagent.sessions import lineup as lu
+
+        items, state = self._lineup_state()
+        if not items:
+            return lu.describe(items, state, {})
+        if state.get("active") and state.get("task_id"):
+            return f"The line-up is already running (task #{state['task_id']})."
+        index = lu.next_index(items, state)
+        if index is None:  # every project ran: a new round
+            state["done"], index = [], 0
+        state["active"], state["index"] = True, index
+        self._lineup_save(items, state, actor)
+        return self._lineup_run(items, state, actor)
+
+    def _lineup_run(self, items: list[str], state: dict, actor: str) -> str:
+        recipes = dict(self.ctx.preferences.get(self.RECIPES_KEY, {}) or {})
+        while state["index"] < len(items) and items[state["index"]] not in recipes:
+            state["done"].append({"index": state["index"], "task_id": None, "ok": False, "ended": "skipped"})
+            state["index"] += 1  # a project that is no longer saved is skipped, and shown as not done
+        if state["index"] >= len(items):
+            state["active"] = False
+            self._lineup_save(items, state, actor)
+            return self._lineup_report(items, state)
+        name = items[state["index"]]
+        user = next((u for u in self.users.list() if u.telegram_user_id == state.get("user_id")), None)
+        task = self.ctx.tasks.create_task(
+            recipes[name], "telegram", title=f"line-up {state['index'] + 1}/{len(items)}: {name}",
+            requested_by="lineup", telegram_user_ref=user.id if user is not None else None,
+            on_screen=bool(self.ctx.preferences.get("agent.screen_default", True)))
+        state["task_id"] = task.id
+        self._lineup_save(items, state, actor)
+        self.ctx.audit.record("lineup.run", actor=actor, source="telegram", details={"project": name, "task": task.id})
+        if self.engine is not None and hasattr(self.engine, "wake"):
+            self.engine.wake()
+        return f"📋 Line-up {state['index'] + 1} of {len(items)}: “{name}” started as task #{task.id}."
+
+    def _lineup_report(self, items: list[str], state: dict) -> str:
+        done = {d["index"]: d for d in state.get("done", [])}
+        lines = [f"{i + 1}. {name}: " + ("✓ done" if done.get(i, {}).get("ok") else "✗ did not finish")
+                 + (f" (task #{done[i]['task_id']})" if done.get(i, {}).get("task_id") else "")
+                 for i, name in enumerate(items)]
+        return "📋 Line-up finished:\n" + "\n".join(lines)
+
+    def lineup_result(self, task_id: int, ok: bool, summary: str) -> None:
+        from deskagent.sessions import lineup as lu
+
+        items, state = self._lineup_state()
+        outcome = lu.record_end(state, task_id, ok, summary)
+        if not outcome:
+            return
+        chat, who = state.get("chat_id"), state.get("user_id")
+        if outcome == "stop":
+            self._lineup_save(items, state, "lineup")
+            if chat:
+                self.send(int(chat), f"⏹ Line-up stopped: task #{task_id} was cancelled. /lineup start carries on "
+                                     "with the next project.", who)
+            return
+        state["index"] += 1
+        note = self._lineup_run(items, state, "lineup")
+        if chat:
+            self.send(int(chat), note, who)
+
+    # ───────────── 20.1: paste or type code; the 30-minute check ─────────────
+    def _paste(self, m, user, rest: str, actor: str) -> None:
+        from deskagent.tools.visible_files import PASTE_KEY
+
+        choice = rest.strip().lower()
+        if choice not in ("on", "off"):
+            now = self.ctx.preferences.get(PASTE_KEY, "type")
+            self.send(m.chat_id, f"Code files in VS Code are {'PASTED' if now == 'paste' else 'TYPED key by key'}. "
+                                 "/paste on: paste each code file at once (on screen, far faster, nothing VS Code "
+                                 "does can change it). /paste off: type key by key at human speed.", m.user_id)
+            return
+        if not user.can_approve:
+            raise PermissionDenied("Only accounts that can approve actions may change this.")
+        self.ctx.preferences.set(PASTE_KEY, "paste" if choice == "on" else "type", actor)
+        self.send(m.chat_id, "Code files will be pasted in VS Code (everything else is still typed)." if choice == "on"
+                  else "Code files will be typed key by key again.", m.user_id)
+
+    def _check_project(self, m, user, msg_id, actor: str) -> None:
+        """/check: the 30-minute project that uses everything long jobs use. Run it after every update, before a
+        long job: it shows in half an hour what a 10-hour job would show after hours."""
+        from deskagent.sessions.recipes import CHECK_PROJECT
+
+        self._new_task(m, user, msg_id, CHECK_PROJECT, "auto")
+
+    AUTO_DIAG_KEY = "diagnostics.auto_send"
+
+    def auto_diagnostics(self, task_id: int, ok: bool, summary: str, chat_id: int | None, user_id: int | None,
+                         problems: int = 0) -> None:
+        """20.1: a job that failed or ended with problems sends its diagnostics here by itself (/autodiag off to
+        stop), so nothing has to be remembered on the PC. A job you cancelled sends nothing."""
+        if chat_id is None or not self.ctx.preferences.get(self.AUTO_DIAG_KEY, True):
+            return
+        if summary.startswith("Cancelled") or (ok and not problems and not summary.startswith("Finished, with")):
+            return
+        from deskagent.diagnostics import build_report
+
+        path = build_report(self.ctx, self.engine)
+        self.send_file(chat_id, path, f"🩺 Diagnostics for task #{task_id}, sent by itself because it "
+                                      f"{'did not finish' if not ok else 'ended with problems'}. Forward this file "
+                                      "for fixes. (/autodiag off stops these.)", user_id, task_id)
+
+    def _autodiag(self, m, user, rest: str, actor: str) -> None:
+        choice = rest.strip().lower()
+        if choice in ("on", "off"):
+            if not user.can_approve:
+                raise PermissionDenied("Only accounts that can approve actions may change this.")
+            self.ctx.preferences.set(self.AUTO_DIAG_KEY, choice == "on", actor)
+        now = "ON" if self.ctx.preferences.get(self.AUTO_DIAG_KEY, True) else "OFF"
+        self.send(m.chat_id, f"Diagnostics after a job that fails or ends with problems: {now}. /autodiag on|off",
+                  m.user_id)
+
     # ───────────── after every result ─────────────
-    def after_result(self, task_id: int, ok: bool, summary: str, chat_id: int | None, user_id: int | None) -> None:
+    def after_result(self, task_id: int, ok: bool, summary: str, chat_id: int | None, user_id: int | None,
+                     problems: int = 0) -> None:
         for step in (lambda: self.project_result(task_id, ok, summary),
+                     lambda: self.lineup_result(task_id, ok, summary),
+                     lambda: self.auto_diagnostics(task_id, ok, summary, chat_id, user_id, problems),
                      lambda: self.team_result(task_id, ok, summary),
                      lambda: chat_id is not None and self.speak_result(task_id, summary, chat_id, user_id)):
             try:

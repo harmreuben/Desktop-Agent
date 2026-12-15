@@ -67,24 +67,29 @@ Send any message to give the agent a task, e.g. “Analyse sales.xlsx in my Docu
 /continue N or /discard N – after a restart, go on with an interrupted task or drop it
 /progress N – a progress message every N minutes while a task runs (0 = off)
 /demo – a 2-minute visible test of the mouse and keyboard that needs no AI
-/selftest – check Notepad, VS Code, the terminal and Excel on this PC, one by one (no AI)
-/watch [minutes] – a picture of the screen every half minute for that long (default 2, up to 30); /watch off
-/recipe save NAME <job> – save a job you repeat; /recipe NAME runs it; /recipes lists them; /recipe remove NAME
-/recipe starters – ready-made recipes (M-Pesa summary, bookkeeping, payroll draft…); /recipe export NAME – as a file
-/tell <text> – tell the running task something (change of plan); voice notes saying stop, pause, resume or cancel work too
+/selftest – check Notepad, VS Code, the terminal and Excel one by one (no AI)
+/check – a 30-minute test project: run it after each update
+/paste on|off – paste code files in VS Code · /autodiag on|off – diagnostics after problems
+/watch [minutes] – a picture of the screen every half minute (default 2, up to 30); /watch off
+/recipe save NAME <job> – save a job; /recipe NAME runs it; /recipes; /recipe remove NAME
+/save NAME [task#] – save your latest task (or task #) as a project; /saved lists them
+/lineup add NAME… · /lineup start · /lineup stop – saved projects run one after another
+/schedule add daily 21:00 lineup – start the line-up at a time (or: … project NAME)
+/recipe starters – ready-made recipes; /recipe export NAME – as a file
+/tell <text> – tell the running task something; voice notes saying stop, pause, resume or cancel work too
 /speak pc|phone|both|off – results read aloud on this PC and/or sent as sound
-/project new NAME | goal | days | HH:MM | hours – a goal over several days, one part a day after you approve; /projects
-/teach start NAME – do a job yourself while it watches the windows; /teach stop writes it as a recipe
-/team on <folder> – share status, lessons and jobs with your other PC through a shared folder; /team – all PCs
+/project new NAME | goal | days | HH:MM | hours – a goal over several days, one part a day; /projects
+/teach start NAME – do a job while it watches; /teach stop writes it as a recipe
+/team on <folder> – share status, lessons and jobs with your other PC; /team – all PCs
 /handoff pc2 <job> – give a job to another PC (needs /team); its result comes here
-/selfreview – it reviews its own recent failures and proposes lessons; /audit – the latest actions on record
+/selfreview – it reviews its recent failures and proposes lessons; /audit – latest actions
 /ai – your AI services; /ai default NAME, /ai backup NAME, /ai nobackup NAME, /ai test [NAME], /ai tokens N
 /failshots on|off – a picture of the screen when a task fails (on by default)
 /diagnostics – a report to send for help (no keys or passwords inside)
-/schedule – scheduled jobs (off until /schedule on); /schedule add every monday 08:00 <task>; /schedule remove 2
+/schedule – jobs on a timetable (off until /schedule on); /schedule add every monday 08:00 <task>
 /pcname pc2 – name this PC; /pcs – which PCs are there and what they are doing
-/usehere – (in a group with both PCs' bots) let this PC work there; then start tasks with /pc1 … or /pc2 …
-/update – check GitHub for a newer DeskAgent; /update now installs it (when no task is running); /update delay 24 – this PC waits 24 hours after a release
+/usehere – (in a group with both PCs' bots) let this PC work there; then /pc1 … or /pc2 …
+/update – check GitHub for a newer version; /update now installs it; /update delay 24 – wait 24 h after a release
 /stop – EMERGENCY STOP: the agent lets go of mouse and keyboard and cancels its tasks
 /resume_control <PIN> – take back control after an emergency stop (needs your approval PIN)
 /speed [slow|normal|human_like|fast] – show or change the pace
@@ -543,8 +548,11 @@ class TelegramBot(MoreCommands):
             user = self.users.by_telegram_id(int(item.get("user_id", 0)))
             if user is None or not user.is_authorised:
                 continue  # whoever set it up is no longer allowed: it does not run
+            text = self._scheduled_text(item, user)  # 20.0.5: "lineup" and "project NAME" (saved projects)
+            if text is None:
+                continue
             on_screen = bool(prefs.get("agent.screen_default", sys.platform == "win32"))
-            task = self.ctx.tasks.create_task(str(item["text"]), "telegram", requested_by=f"schedule:{item.get('id')}",
+            task = self.ctx.tasks.create_task(text, "telegram", requested_by=f"schedule:{item.get('id')}",
                                               telegram_user_ref=user.id, on_screen=on_screen)
             self.users.log_message(telegram_user_id=user.telegram_user_id, chat_id=int(item["chat_id"]),
                                    direction="inbound", message_type="text",
@@ -560,6 +568,29 @@ class TelegramBot(MoreCommands):
             if self.engine is not None and hasattr(self.engine, "wake"):
                 self.engine.wake()
         return started
+
+    def _scheduled_text(self, item: dict, user) -> str | None:
+        """What a scheduled job runs. "lineup" starts the line-up (and makes no task of its own); "project NAME"
+        runs that saved project; anything else is the task itself."""
+        said = str(item["text"]).strip()
+        low = said.lower().lstrip("/")
+        chat = int(item["chat_id"])
+        if low in ("lineup", "lineup start", "line-up"):
+            _items, state = self._lineup_state()
+            state["chat_id"], state["user_id"] = chat, user.telegram_user_id
+            self._lineup_save(_items, state, f"schedule:{item.get('id')}")
+            self.send(chat, f"⏰ Scheduled job {item.get('id')}: " + self.lineup_start(f"schedule:{item.get('id')}"),
+                      user.telegram_user_id)
+            return None
+        match = re.fullmatch(r"(?:project|recipe)\s+([a-z0-9][a-z0-9_-]{0,39})", low)
+        if match:
+            text = (self.ctx.preferences.get(self.RECIPES_KEY, {}) or {}).get(match.group(1))
+            if not text:
+                self.send(chat, f"⏰ Scheduled job {item.get('id')}: there is no saved project called "
+                                f"“{match.group(1)}”, so nothing started. /saved lists them.", user.telegram_user_id)
+                return None
+            return text
+        return said
 
     def _refuse(self, incoming: Incoming) -> None:
         if not incoming.name or incoming.chat_type != "private":
@@ -1479,7 +1510,8 @@ class TelegramBot(MoreCommands):
         finally:
             if task_id:
                 self.after_result(task_id, bool(event.payload.get("ok")), event.payload.get("summary") or "",
-                                  target[0] if target else None, target[1] if target else None)
+                                  target[0] if target else None, target[1] if target else None,
+                                  int(event.payload.get("problems") or 0))
 
     def _send_result(self, event, task_id, target) -> None:
         if target is None:

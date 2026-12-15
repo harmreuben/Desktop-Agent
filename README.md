@@ -29,6 +29,27 @@ It installs Inno Setup with winget if it's missing. Add `-SkipTests` to build fa
 
 The rest of this README is about running DeskAgent from source.
 
+## What's new in 20.1.0
+
+One update with everything since 20.0 (docs/RELEASE_20_1_0.md):
+- **Crash and wrong-file fixes.** A window closing mid-step no longer kills a long job. DeskAgent now checks VS Code's full path before typing into a file.
+- **Saved projects and a line-up.** `/save`, `/saved` and `/lineup` run projects one after another, and `/schedule daily 21:00 lineup` starts them on a schedule.
+- **Diagnostics in Telegram.** A job that fails or ends with problems sends its diagnostics zip to the chat by itself (`/autodiag off` stops this).
+- **Checks and paste mode.** `/check` is a 30-minute test project to run after each update. `/paste on` pastes code files in VS Code; it is off by default.
+- **One-command publishing.** `scripts\apply_update.ps1 <zip>` copies the update in, commits, pushes and tags it.
+
+## What's new in 20.0.4
+
+Self-update now works on GitHub's side (docs/RELEASE_20_0_4.md). GitHub's build server no longer runs the health check that needs a real desktop, which had stopped every release from being published.
+
+## What's new in 20.0.3
+
+Fixes from task #87 (docs/RELEASE_20_0_3.md):
+- A timed job that stops early is sent back more often, each time with its own list of stages to check.
+- The report says plainly when a job ended early.
+- A problem counts as solved only when a step shows it.
+- A Windows pop-up over a close button is dismissed.
+
 ## What's new in 20.0.2
 
 A more premium look (docs/RELEASE_20_0_2.md). Nothing about what DeskAgent does, or its safety rules, has changed.
@@ -227,6 +248,12 @@ See docs/RELEASE_1_8_0.md: time from your message is enforced, a safer updater, 
    ```powershell
    git tag v3.0.1
    git push origin v3.0.1
+   ```
+
+   **From 20.1 on, one command does all of that for a downloaded update zip** (copy in, commit, push, tag):
+
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\scripts\apply_update.ps1 "$env:USERPROFILE\Downloads\ai-desktop-agent-vX.zip"
    ```
 
    GitHub builds the installer and the release by itself (`.github/workflows/release.yml`). If GitHub Actions is not

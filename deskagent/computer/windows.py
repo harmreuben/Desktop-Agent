@@ -121,9 +121,13 @@ class WindowsDesktop:
         return "normal"
 
     def _info(self, wrapper, foreground: int) -> WindowInfo:
-        handle = int(wrapper.handle)
+        raw_handle, raw_pid = wrapper.handle, wrapper.process_id()
+        if raw_handle is None or raw_pid is None:
+            # the window closed while it was being read (tasks #86 and #88: int(None) ended both jobs)
+            raise EnvironmentProblem("That window closed while it was being read.")
+        handle = int(raw_handle)
         rect = wrapper.rectangle()
-        pid = int(wrapper.process_id())
+        pid = int(raw_pid)
         return WindowInfo(handle, wrapper.window_text(), self._process_name(pid), pid,
                           (rect.left, rect.top, rect.right, rect.bottom), self._state(handle),
                           handle == foreground)
@@ -186,7 +190,7 @@ class WindowsDesktop:
             return None
         try:
             return self._info(self._wrapper(handle), handle)
-        except EnvironmentProblem:
+        except Exception:  # noqa: BLE001 - the window in front closed while being read: nothing is in front
             return None
 
     def focus(self, handle: int) -> None:
@@ -259,7 +263,7 @@ class WindowsDesktop:
         root = user32.GetAncestor(hwnd, GA_ROOT) or hwnd
         try:
             return self._info(self._wrapper(int(root)), int(user32.GetForegroundWindow() or 0))
-        except EnvironmentProblem:
+        except Exception:  # noqa: BLE001 - the window closed while being read
             return None
 
     def launch(self, target: str) -> None:

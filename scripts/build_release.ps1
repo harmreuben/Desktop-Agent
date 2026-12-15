@@ -18,7 +18,10 @@
 [CmdletBinding()]
 param(
     [switch]$SkipTests,
-    [switch]$SkipInstaller
+    [switch]$SkipInstaller,
+    # On GitHub's build server: no desktop, no browser profile, no Credential Manager for this user, so the health
+    # check that needs them is skipped there (it still runs on your PC). 20.0.4: this check stopped every release.
+    [switch]$OnBuildServer
 )
 
 $ErrorActionPreference = "Stop"
@@ -80,8 +83,12 @@ try {
     if ($shown -notmatch [regex]::Escape($version)) { Fail "deskagent-cli.exe reports '$shown', expected $version." }
     & $cli init
     if ($LASTEXITCODE -ne 0) { Fail "The built app could not create its database." }
-    & $cli doctor --browser
-    if ($LASTEXITCODE -ne 0) { Fail "The built app's health check found problems (see above)." }
+    if ($OnBuildServer) {
+        Write-Host "Build server: the health check that needs a desktop, a browser and Credential Manager is skipped."
+    } else {
+        & $cli doctor --browser
+        if ($LASTEXITCODE -ne 0) { Fail "The built app's health check found problems (see above)." }
+    }
 } finally {
     $env:DESKAGENT_DATA_DIR = $saved.data
     $env:DESKAGENT_WORKSPACE_DIR = $saved.ws

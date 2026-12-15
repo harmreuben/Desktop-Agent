@@ -353,7 +353,9 @@ def test_failed_task_is_reported_without_files(ctx, fake, home):  # noqa: F811
     bot.handle_update(message("read none.csv"))
     [task] = ctx.tasks.list_tasks()
     engine.run_task(task.id)
-    assert fake.texts()[-1].startswith(f"⚠️ Task #{task.id} did not finish") and fake.documents() == []
+    assert fake.texts()[-1].startswith(f"⚠️ Task #{task.id} did not finish")
+    [diagnostics] = fake.documents()                     # no result files; only the diagnostics zip (20.1)
+    assert b"deskagent-diagnostics" in diagnostics and f"task #{task.id}".encode() in diagnostics
 
 
 # ───────────── Phase 9: memory and breaks over Telegram ─────────────
@@ -505,7 +507,8 @@ def test_demo_command_and_failure_picture(bot, fake, ctx):
     bot.engine.desktop = FakeDesktop()
     bot._subscribe()
     ctx.bus.publish("task.result", task_id=task.id, summary="Failed: something", ok=False)
-    assert fake.documents() and b"the screen at the end" in fake.documents()[-1]
+    assert any(b"the screen at the end" in d for d in fake.documents())
+    assert b"deskagent-diagnostics" in fake.documents()[-1]          # 20.1: then the diagnostics, by themselves
 
 
 # ───────────── 1.8.6: a long prompt arrives as several Telegram messages ─────────────

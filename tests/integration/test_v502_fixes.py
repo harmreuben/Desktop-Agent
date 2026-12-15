@@ -15,14 +15,39 @@ def done_plan(text="All done."):
 
 
 # ───────────── a timed job may not stop hours early ─────────────
+def work_then_done(n: int, text="Done."):
+    """A round that does real work (writes a new note) and then says the job is done."""
+    return json.dumps({"goal": "g", "continue_after": False, "steps": [
+        {"description": "Write a note", "tool": "files.write_text", "arguments": {"path": f"note{n}.md", "content": "x"}},
+        {"description": "Say", "tool": "agent.reply", "arguments": {"text": text}}]})
+
+
 def test_a_timed_job_that_says_done_early_is_sent_back_to_check(ctx, home):  # noqa: F811
-    llm = ScriptedLLM(done_plan("Finished everything."), done_plan(), done_plan(), done_plan(), "Summary.")
-    done = make_engine(ctx, home, llm).run_task(ctx.tasks.create_task("Work for 3 hours on the sales", "desktop").id)
+    llm = ScriptedLLM(*[work_then_done(n) for n in range(4)], "Summary.")
+    done = make_engine(ctx, home, llm).run_task(ctx.tasks.create_task("Work for 1 hour on the sales", "desktop").id)
     assert done.status == TaskStatus.COMPLETED, done.error_message
     sent_back = [log for log in ctx.tasks.logs(done.id) if log["event"] == "task.not_done_yet"]
-    assert len(sent_back) == 3                                    # three times, then it may finish
+    assert len(sent_back) == 3                       # an hour left: three times (one per half hour, at least 3)
     assert "NOT FINISHED" in llm.calls[1][1].content and "CHECK each one" in llm.calls[1][1].content
     assert "you may finish now" in llm.calls[3][1].content
+    assert done.result_summary.startswith("⏱ Ended early:")                     # said plainly at the top
+
+
+def test_a_long_job_is_sent_back_more_often_with_its_own_stages(ctx, home):  # noqa: F811
+    request = ("Work for 6 hours on the shop.\nSTAGES\n1. Setup (20 min): folders.\n2. Database (40 min): tables."
+               "\n3. Reports (30 min): CSV.\nEXTRAS: a chart.")
+    llm = ScriptedLLM(*[work_then_done(n) for n in range(9)], "Summary.")
+    done = make_engine(ctx, home, llm).run_task(ctx.tasks.create_task(request, "desktop").id)
+    sent_back = [log for log in ctx.tasks.logs(done.id) if log["event"] == "task.not_done_yet"]
+    assert len(sent_back) == 8                       # six hours left: up to 8 times, not 3
+    assert "1. Setup; 2. Database; 3. Reports; EXTRAS" in llm.calls[1][1].content
+
+
+def test_an_ai_that_does_nothing_more_when_sent_back_is_let_go_and_reported(ctx, home):  # noqa: F811
+    llm = ScriptedLLM(*[done_plan()] * 6, "Summary.")
+    done = make_engine(ctx, home, llm).run_task(ctx.tasks.create_task("Work for 5 hours on it", "desktop").id)
+    sent_back = [log for log in ctx.tasks.logs(done.id) if log["event"] == "task.not_done_yet"]
+    assert len(sent_back) == 2 and done.result_summary.startswith("⏱ Ended early")
 
 
 def test_an_untimed_job_finishes_when_the_ai_says_so(ctx, home):  # noqa: F811
@@ -194,3 +219,50 @@ def test_the_self_test_runs_every_check_and_reports_each_one(ctx, home, monkeypa
     assert "✓ Notepad: replace that note" in summary
     note = ctx.settings.resolved_workspace_dir / "selftest" / "notepad-101010.txt"
     assert note.read_text() == "DeskAgent self-test: this note was replaced.\n"
+
+
+# ───────────── 20.0.3: "solved another way" needs a step that shows it ─────────────
+def test_a_problem_claimed_fixed_with_no_step_showing_it_stays_not_solved():
+    problems = ProblemList()
+    checkpoint = problems.add("Save a checkpoint", "code.checkpoint", {"project": "kinyozi"}, "focus moved away")
+    readme = problems.add("Write README.md", "desktop.write_file", {"path": "C:/p/README.md"}, "saved text differs")
+    problems.succeeded("desktop.edit_lines", {"path": "C:/p/README.md"}, "Fix README.md")   # the same file, another tool
+    problems.mark(fixed=[checkpoint.number, readme.number])
+    assert readme.fixed and "worked" in readme.how
+    assert not checkpoint.fixed and checkpoint.claimed
+    assert "no later step shows it" in problems.report()
+    problems.succeeded("code.checkpoint", {"project": "kinyozi"}, "Checkpoint")
+    assert checkpoint.fixed                                         # a real checkpoint later does fix it
+
+
+def test_a_success_before_the_failure_is_no_proof():
+    problems = ProblemList()
+    problems.succeeded("code.checkpoint", {"project": "x"}, "an earlier checkpoint")
+    late = problems.add("Checkpoint", "code.checkpoint", {"project": "y"}, "failed")
+    problems.mark(fixed=[late.number])
+    assert not late.fixed
+
+
+# ───────────── 20.0.5: one step's internal error does not end the job (tasks #86 and #88) ─────────────
+def test_an_internal_error_in_one_step_goes_on_the_fix_later_list_and_the_job_goes_on(ctx, home, monkeypatch):  # noqa: F811
+    from deskagent.tools import builtin as file_tools
+
+    calls = {"n": 0}
+    original = file_tools.ReadText.run
+
+    def crashing(self, args, tool_ctx):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            int(None)  # what tasks #86 and #88 died of: a window closed while it was being read
+        return original(self, args, tool_ctx)
+
+    monkeypatch.setattr(file_tools.ReadText, "run", crashing)
+    (home / "Documents").mkdir(exist_ok=True)
+    (home / "Documents" / "sales.csv").write_text("a,b\n1,2\n")
+    read = {"description": "Read the sales", "tool": "files.read_text", "arguments": {"path": "Documents/sales.csv"}}
+    llm = ScriptedLLM(json.dumps({"goal": "g", "continue_after": True, "steps": [read]}),
+                      json.dumps({"goal": "g", "continue_after": False, "fixed": [1], "steps": [read]}), "Summary.")
+    done = make_engine(ctx, home, llm).run_task(ctx.tasks.create_task("read the sales", "desktop").id)
+    assert done.status == TaskStatus.COMPLETED, done.error_message
+    assert "internal error" in llm.calls[1][1].content and "TypeError" in llm.calls[1][1].content
+    assert calls["n"] == 2

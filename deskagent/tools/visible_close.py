@@ -48,6 +48,21 @@ def _cancel_question(ctx: ToolContext, window, baseline: set[int]) -> None:
         press_into(ctx, asking, ["esc"])
 
 
+def _dismiss_windows_popup(ctx: ToolContext, window) -> bool:
+    """A Windows pop-up (a notification, the taskbar's or Start's flyout) in front: Escape closes it. Only Windows'
+    own pop-ups get the Escape; an app window in front is left alone. True if one was dismissed."""
+    from deskagent.tools.visible_open import PASSING_PROCESSES
+
+    desktop = _desktop(ctx)
+    front = desktop.active_window()
+    if front is None or front.handle == window.handle or front.process.lower() not in PASSING_PROCESSES \
+            or front.process.lower() in ("python.exe", "pythonw.exe", "deskagent.exe"):
+        return False
+    desktop.press(["escape"])
+    ctx.token.sleep(0.6)
+    return True
+
+
 def close_opened_apps(ctx: ToolContext, baseline: set[int]) -> tuple[list[str], list[str]]:
     """Close what the task opened. Returns (titles closed, titles left open with the reason)."""
     if not ctx.launched or ctx.desktop is None:
@@ -67,6 +82,8 @@ def close_opened_apps(ctx: ToolContext, baseline: set[int]) -> tuple[list[str], 
         except OperationCancelled:
             raise
         except AgentError as exc:
+            if "covered" in str(exc) and attempts[window.handle] < 2 and _dismiss_windows_popup(ctx, window):
+                continue  # task #87: a Windows pop-up lay over VS Code's close button; it is gone, try again
             attempts[window.handle] = 2
             kept.append(f"{window.title} (could not be closed: {str(exc)[:80]})")
             continue

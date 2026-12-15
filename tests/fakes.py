@@ -290,7 +290,14 @@ class HumanWindows(FakeDesktop):
             elif mode == "openbox":
                 self.windows.pop(self.active, None)
                 owner = self.windows[self.box_owner]
-                owner["title"] = f"{_P(text).name} - {owner['title'].rsplit(' - ', 1)[-1]}"
+                app = owner["title"].rsplit(" - ", 1)[-1]
+                opened = _P(text.strip('"'))
+                if app == "Visual Studio Code" and opened.is_dir():
+                    owner["folder"] = opened.name           # VS Code shows the open folder's name in its title
+                if app == "Visual Studio Code" and opened.is_file() and owner.get("folder"):
+                    owner["title"] = f"{opened.name} - {owner['folder']} - {app}"
+                else:
+                    owner["title"] = f"{_P(text).name} - {app}"
                 owner["path"] = text
                 if _P(text).is_file():
                     owner["text"] = _P(text).read_text(encoding="utf-8")

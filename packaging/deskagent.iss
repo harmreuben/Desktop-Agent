@@ -3,7 +3,7 @@
 ; Windows, and an uninstaller that keeps your data (tasks, settings, files) unless you delete it yourself.
 
 #ifndef AppVersion
-  #define AppVersion "20.0.2"
+  #define AppVersion "20.1.0"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\dist\DeskAgent"

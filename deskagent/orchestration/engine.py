@@ -10,6 +10,7 @@ needs approval are refused until the approval workflow exists (Phase 10).
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
 from collections.abc import Callable
@@ -41,7 +42,8 @@ FIXUP_SHARE, FIXUP_MIN, FIXUP_MAX = 0.15, 5.0, 60.0  # a timed job keeps this sh
 FIXUP_ROUNDS = 8        # a job with no time set gets this many planning rounds for the fix-up phase
 LESSONS_KEY, MAX_LESSONS = "agent.lessons", 60  # 4.2: what worked after a failure, reused in later jobs
 EARLY_STOP_MINUTES = 20  # 5.0.2: a timed job that says "done" with more time left than this is sent back to check
-EARLY_STOP_TIMES = 3     # …at most this many times; then it may finish (with its report)
+EARLY_STOP_TIMES = 3     # …at least this many times (one more per half hour left, up to EARLY_STOP_MOST)
+EARLY_STOP_MOST = 8      # 20.0.3: task #87 stopped after 3 of 6 hours with stages 7 and 8 barely done
 PLAN_FAILURES = 4       # unusable AI replies in a row before the task stops
 MAX_MINUTES_KEY, MAX_MINUTES_DEFAULT = "agent.max_task_minutes", 120  # a task never runs longer than this
 CLOSE_APPS_KEY = "agent.close_opened_apps"  # on by default: the desktop is left clean when a task ends
@@ -425,6 +427,8 @@ class AgentEngine:
             fixing = False            # the fix-up phase: the rest is done, now the listed problems
             fixup_rounds = 0
             sent_back = 0             # times a timed job was told it is not finished yet (task #82 stopped 7½ h early)
+            worked_at_send = -1       # real steps done when it was last sent back (none since = it will not go on)
+            ended_early = 0.0         # minutes left when a timed job finished anyway (said plainly in the report)
             in_a_row = 0              # failed steps with nothing working in between
             plan_failures = 0
             worked = 0                # steps that did real work (not only a reply)
@@ -534,7 +538,11 @@ class AgentEngine:
                         in_a_row += 1
                         failed_round = True
                         break
-                    except AgentError as exc:
+                    except Exception as raw:  # noqa: BLE001 - see below
+                        # 20.0.5: an unexpected error inside one step (tasks #86 and #88: "int() argument … not
+                        # 'NoneType'" while a window closed) used to end a 10-hour job. It is now one problem on the
+                        # fix-later list, logged in full for the diagnostics, and the job carries on.
+                        exc = raw if isinstance(raw, AgentError) else self._internal_error(raw, step, task_id)
                         kind = BLOCKED if isinstance(exc, PermissionDenied) else RETRY
                         if kind == RETRY and is_test_run(step.tool, step.arguments):
                             tests_failed.add(target_of(step.arguments, step.tool))
@@ -584,14 +592,20 @@ class AgentEngine:
                                         + plan.next_task.strip()[:1500]))
                         plan.next_task = None
                         continue
-                    if asked is not None and left > EARLY_STOP_MINUTES and sent_back < EARLY_STOP_TIMES:
+                    limit = min(EARLY_STOP_MOST, max(EARLY_STOP_TIMES, int(left // 30)))
+                    idle_twice = worked_at_send == worked and sent_back >= 2  # sent back, and did nothing since
+                    if asked is not None and left > EARLY_STOP_MINUTES and sent_back < limit and not idle_twice:
                         sent_back += 1
+                        worked_at_send = worked
                         open_now = problems.to_retry()
                         tasks.log(task_id, "INFO", "task.not_done_yet", f"The AI said it was done with {left:.0f} "
                                                                        f"minutes left; sent back ({sent_back}).")
-                        results.append(("(not finished)", self._not_done_yet(left, open_now, sent_back)))
+                        results.append(("(not finished)", self._not_done_yet(left, open_now, sent_back, limit,
+                                                                             task.instruction)))
                         fixing = fixing or bool(open_now)
                         continue
+                    if asked is not None and left > EARLY_STOP_MINUTES:
+                        ended_early = left
                     if fixing or not problems.to_retry():
                         break
                     fixing = True  # the job is done apart from the fix-later list: now solve those
@@ -633,6 +647,10 @@ class AgentEngine:
             report = problems.report()
             if report:
                 summary = f"{summary}\n\n{report}"
+            if ended_early:
+                summary = (f"⏱ Ended early: {asked - ended_early:.0f} of the {asked:.0f} minutes asked were used. The AI "
+                           f"said the work was done and was sent back {sent_back} time(s) to check the stages first."
+                           f"\n\n{summary}")
             if problems.unsolved:
                 summary = (f"Finished, with {problems.unsolved} problem(s) not solved (listed at the end).\n\n"
                            f"{summary}")
@@ -992,6 +1010,14 @@ class AgentEngine:
 
         return ask
 
+    @staticmethod
+    def _internal_error(raw: Exception, step, task_id: int) -> AgentError:
+        log.error("Task %s, step %r (%s) hit an internal error", task_id, step.description[:80], step.tool,
+                  exc_info=raw)
+        return EnvironmentProblem(f"DeskAgent hit an internal error in this step ({type(raw).__name__}: "
+                                  f"{str(raw)[:200]}). The step did not finish; it can be tried again or another "
+                                  "way.")
+
     READ_ONLY_WORDS = ("read", "list", "search", "inspect", "git_status", "git_diff", "git_log", "http_check",
                        "screenshot", "find", "look", "reply", "wait", "status", "describe")
 
@@ -1023,16 +1049,32 @@ class AgentEngine:
             tests_failed.clear()
 
     @staticmethod
-    def _not_done_yet(left: float, open_now, times: int) -> str:
-        """A timed job said "done" early (task #82: 2½ of 10 hours). It goes back over the request instead."""
+    def stages_of(instruction: str) -> list[str]:
+        """The numbered stages of a request ("1. Setup (20 min): …" → "1. Setup"), and EXTRAS if it has them."""
+        found = [f"{m.group(1)}. {m.group(2).strip()}" for m in
+                 re.finditer(r"(?m)^\s*(\d{1,2})[.)]\s+([^(\n:–]{2,60}?)\s*(?:\(|:|–|$)", instruction)]
+        if re.search(r"(?m)^\s*EXTRAS\b", instruction):
+            found.append("EXTRAS")
+        return found[:20]
+
+    @classmethod
+    def _not_done_yet(cls, left: float, open_now, times: int, limit: int = EARLY_STOP_TIMES,
+                      instruction: str = "") -> str:
+        """A timed job said "done" early (task #82: 2½ of 10 hours; #87: 3 of 6). It goes back over the request,
+        stage by stage, instead."""
         parts = [f"NOT FINISHED: you said the job is done, but {left:.0f} of the minutes the user asked for are left. "
                  "Before stopping, go through the user's request stage by stage and CHECK each one against what "
                  "really exists (read the files, run the tests with code.run_tests, look at the saved workbook). Do "
                  "what is missing or wrong, then the extras, and keep working in small finished pieces."]
+        stages = cls.stages_of(instruction)
+        if stages:
+            parts.append("The request's stages, to check one by one (each needs its DONE WHEN or a step that shows "
+                         "it, in THIS task): " + "; ".join(stages) + ". Start with the first one that is not "
+                         "shown done.")
         if open_now:
             parts.append(f"{len(open_now)} problem(s) are still not solved: work on them with a DIFFERENT approach "
                          "(read the error text first; for failing tests, open the file the error names and fix it).")
-        if times >= EARLY_STOP_TIMES:
+        if times >= limit:
             parts.append("If, after checking, everything asked for really is done and verified, you may finish now "
                          "with an honest summary.")
         return " ".join(parts)

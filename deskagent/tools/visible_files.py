@@ -206,6 +206,32 @@ def type_into_save_box(ctx: ToolContext, owner: WindowInfo, target: Path, open_k
         raise EnvironmentProblem(f"{target.name} was not saved (the Save As box may be showing a message).")
 
 
+EVIDENCE_KEEP = 12
+
+
+def _evidence(ctx: ToolContext, target: Path) -> str:
+    """20.0.5: when a saved file is not what was typed, keep a picture of the window in front (only that window),
+    so the next diagnostics show what the app displayed: a "file changed on disk" notice, a wrong tab, a box.
+    Saved in DeskAgent's data folder; the last few go into /diagnostics. Returns a note for the step's result."""
+    try:
+        if ctx.artifacts is None or ctx.desktop is None:
+            return ""
+        front = _desktop(ctx).active_window()
+        image = _desktop(ctx).screenshot(front.rect if front is not None else None).convert("RGB")
+        image.thumbnail((1400, 1400))
+        folder = Path(ctx.artifacts) / "evidence"
+        folder.mkdir(parents=True, exist_ok=True)
+        from datetime import datetime
+
+        path = folder / f"{datetime.now():%Y%m%d-%H%M%S}-{target.name[:40]}.jpg"
+        image.save(path, "JPEG", quality=70)
+        for old in sorted(folder.glob("*.jpg"))[:-EVIDENCE_KEEP]:
+            old.unlink(missing_ok=True)
+        return " A picture of the window was kept for the diagnostics."
+    except Exception:  # noqa: BLE001 - evidence is a help, never a new failure
+        return ""
+
+
 REPLACE_WORDS = ("confirm", "replace", "already exists")
 
 
@@ -350,6 +376,17 @@ def type_code_lines(ctx: ToolContext, window, content: str) -> None:
     saved file is exactly what was meant."""
     from deskagent.tools.visible_open import press_into, type_into
 
+    if paste_code(ctx, window):
+        # 20.1, your choice (/paste on): the whole file goes in at once with Ctrl+V, in VS Code on screen. Nothing
+        # VS Code does while typing can change it, and it takes seconds instead of minutes.
+        from deskagent.tools.visible_open import activate, is_front
+
+        if not is_front(ctx, window):
+            window = activate(ctx, window)
+        _checkpoint(ctx)
+        _desktop(ctx).paste_text(content.replace("\r\n", "\n"))
+        ctx.token.sleep(0.5)
+        return
     lines = content.replace("\r\n", "\n").split("\n")
     for index, line in enumerate(lines):
         _checkpoint(ctx)
@@ -361,6 +398,19 @@ def type_code_lines(ctx: ToolContext, window, content: str) -> None:
                 continue
         if line:
             type_into(ctx, window, line)
+
+
+PASTE_KEY = "typing.code_files"  # "type" (default: key by key, at human speed) or "paste" (your choice: /paste on)
+
+
+def paste_code(ctx: ToolContext, window) -> bool:
+    """Code files are pasted only in VS Code, and only when you switched it on; everything else is typed."""
+    if window is None or window.process.lower() != "code.exe" or ctx.code is None:
+        return False
+    try:
+        return str(ctx.code.roots._prefs.get(PASTE_KEY, "type")) == "paste"
+    except Exception:  # noqa: BLE001
+        return False
 
 
 DIRTY_MARKS = ("●", "*", "•")
@@ -396,6 +446,34 @@ def _typed_into_this_file(ctx: ToolContext, window, content: str):
                                  "Nothing was saved. Close VS Code's old unsaved files (Don't Save if they are "
                                  "not needed) and try again.")
     return current
+
+
+def title_shows_file(title: str, target: Path) -> bool:
+    """Does this window's title show THIS file, not another file with the same name (every project has a db.py, a
+    README.md and a tests/test_db.py; task #89 typed into another project's db.py six times)?
+    With DeskAgent's VS Code settings the title holds the file's full path; otherwise it holds the file name and the
+    project folder's name, and both must be there."""
+    text = title.lower().replace("/", "\\")
+    full = str(target).lower().replace("/", "\\")
+    if full in text:
+        return True
+    if re.search(r"[a-z]:\\", text):
+        return False  # a full path is shown, and it is another file
+    if target.name.lower() not in text:
+        return False
+    folders = [p.name.lower() for p in list(target.parents)[:3] if p.name]
+    return any(f in text for f in folders)
+
+
+def _wait_for_file_title(ctx: ToolContext, window, target: Path, seconds: float = 4.0):
+    """The same window once its title shows ``target`` (see title_shows_file), or None."""
+    desktop = _desktop(ctx)
+    for _ in range(int(seconds / 0.25) + 1):
+        current = next((w for w in desktop.list_windows() if w.handle == window.handle), None)
+        if current is not None and title_shows_file(current.title, target):
+            return current
+        ctx.token.sleep(0.25)
+    return None
 
 
 def _wait_for_title(ctx: ToolContext, window, word: str, seconds: float = 4.0):
@@ -444,7 +522,7 @@ def type_file_in_notepad(ctx: ToolContext, target: Path, content: str, replacing
         _settle_saved(ctx, target, content)
         problem = _check_saved(target, content)
         if problem:
-            raise EnvironmentProblem(f"Saved {target}, but {problem}")
+            raise EnvironmentProblem(f"Saved {target}, but {problem}" + _evidence(ctx, target))
         return
     make_folder_on_screen(ctx, target.parent)
     from deskagent.tools.visible_open import start_app
@@ -467,7 +545,7 @@ def type_file_in_notepad(ctx: ToolContext, target: Path, content: str, replacing
     _settle_saved(ctx, target, content)
     problem = _check_saved(target, content)
     if problem:
-        raise EnvironmentProblem(f"Saved {target}, but {problem}")
+        raise EnvironmentProblem(f"Saved {target}, but {problem}" + _evidence(ctx, target))
     with _control(ctx):
         if is_front(ctx, window):
             _human(ctx, window.process).press(["ctrl", "w"])  # close the tab
@@ -526,7 +604,7 @@ def type_file_in_vscode(ctx: ToolContext, target: Path, content: str, *, replaci
     else:
         problem = _check_saved(target, content)
     if problem:
-        raise EnvironmentProblem(f"Saved {target}, but {problem}")
+        raise EnvironmentProblem(f"Saved {target}, but {problem}" + _evidence(ctx, target))
 
 
 def _retype_open_file_in_vscode(ctx: ToolContext, target: Path, content: str, plain_text: bool = False) -> None:
@@ -537,16 +615,19 @@ def _retype_open_file_in_vscode(ctx: ToolContext, target: Path, content: str, pl
     from deskagent.tools.visible_open import activate, open_in_app, press_into
 
     open_one = next((w for w in _desktop(ctx).list_windows() if w.process.lower() in VSCODE_PROCESSES
-                     and target.name.lower() in w.title.lower()), None)
+                     and title_shows_file(w.title, target)), None)
     window = open_one if open_one is not None else open_in_app(ctx, "vs code", target)
     with _control(ctx):
         human = _human(ctx, window.process)
         window = activate(ctx, window)
         human.settle(window.rect)
         press_into(ctx, window, ["ctrl", "1"])  # the keyboard into the editor, never the chat or a side panel
-        window = _wait_for_title(ctx, window, target.name)
-        if window is None:
-            raise EnvironmentProblem(f"{target.name} is not the file open in VS Code, so nothing was typed.")
+        shown = _wait_for_file_title(ctx, window, target)
+        if shown is None:
+            current = next((w for w in _desktop(ctx).list_windows() if w.handle == window.handle), window)
+            raise EnvironmentProblem(f"VS Code shows “{current.title[:90]}”, not {target}, so nothing was typed "
+                                     "(another file with the same name may be open).")
+        window = shown
         _checkpoint(ctx)
         if plain_text:
             # A .json tab has JSON auto-closing and suggestions that change typed text ("editor.aBrackets", extra

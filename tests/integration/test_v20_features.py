@@ -445,3 +445,157 @@ def test_the_self_test_checks_python_in_the_terminal_on_its_own():
     names = [c[0] for c in checks("1")]
     assert names.index("Terminal: Python answers") < names.index("Terminal: run the VS Code file")
     assert checks("1")[names.index("Terminal: Python answers")][2]["command"] == ["python", "--version"]
+
+
+def test_a_windows_popup_over_a_close_button_is_dismissed_but_apps_are_not(home, tmp_path):  # noqa: F811
+    from deskagent.tools.visible_close import _dismiss_windows_popup
+    from tests.fakes import FakeDesktop
+
+    fake = FakeDesktop()
+    code = fake.add_window("USAGE.md - kinyozi-bookings - Visual Studio Code", "code.exe")
+    fake.add_window("Pop-upHost", "explorer.exe")                     # in front, over the close button
+    ctx = _tool_ctx(home, tmp_path, desktop=fake)
+    window = next(w for w in fake.list_windows() if w.handle == code)
+    assert _dismiss_windows_popup(ctx, window) and ("press", ("escape",)) in fake.log
+    fake.log.clear()
+    fake.add_window("Inbox - Google Chrome", "chrome.exe")            # your own app in front: left alone
+    assert not _dismiss_windows_popup(ctx, window) and not fake.log
+
+
+# ───────────── 20.0.5: saved projects run one after another, and on a schedule ─────────────
+def test_save_a_sent_project_then_a_line_up_runs_them_one_after_another(ctx):
+    bot, fake, me = _bot(ctx)
+    long_prompt = "Work for 10 hours on this project. PROJECT: Boda Sacco " + "x" * 3900
+    from deskagent.database.telegram_repository import TelegramUserRepository
+
+    user = next(u for u in TelegramUserRepository(ctx.db).list() if u.telegram_user_id == me)
+    first = ctx.tasks.create_task(long_prompt, "telegram", telegram_user_ref=user.id)
+    say(bot, me, "/save boda-sacco")
+    assert "Saved task #" in last(fake) and ctx.preferences.get("telegram.recipes")["boda-sacco"] == long_prompt
+    second = ctx.tasks.create_task("Work for 5 hours on Maji Bills", "telegram", telegram_user_ref=user.id)
+    say(bot, me, f"/save maji {second.id}")
+    say(bot, me, "/lineup add boda-sacco maji")
+    assert "1. boda-sacco" in last(fake) and "2. maji" in last(fake)
+    say(bot, me, "/lineup start")
+    assert "Line-up 1 of 2: “boda-sacco” started as task #" in last(fake)
+    run1 = int(last(fake).rsplit("#", 1)[1].rstrip("."))
+    assert ctx.tasks.get(run1).instruction == long_prompt
+    bot.after_result(run1, False, "Ended with problems.", None, None)          # did not finish: the next one starts
+    assert "Line-up 2 of 2: “maji”" in last(fake)
+    run2 = int(last(fake).rsplit("#", 1)[1].rstrip("."))
+    bot.after_result(run2, True, "Done.", None, None)
+    assert "Line-up finished" in last(fake) and "1. boda-sacco: ✗" in last(fake) and "2. maji: ✓" in last(fake)
+    assert first.id != run1
+
+
+def test_cancelling_a_line_up_task_stops_the_line_up(ctx):
+    bot, fake, me = _bot(ctx)
+    ctx.preferences.set("telegram.recipes", {"a": "Job A", "b": "Job B"}, "test")
+    say(bot, me, "/lineup add a b")
+    say(bot, me, "/lineup start")
+    run1 = int(last(fake).rsplit("#", 1)[1].rstrip("."))
+    tasks_before = len(ctx.tasks.list_tasks())
+    bot.after_result(run1, False, "Cancelled: emergency stop", None, None)
+    assert "Line-up stopped" in last(fake) and len(ctx.tasks.list_tasks()) == tasks_before
+    say(bot, me, "/lineup start")                                              # carries on with the next one
+    assert "Line-up 2 of 2: “b”" in last(fake)
+
+
+def test_a_schedule_can_start_the_line_up_or_a_saved_project(ctx):
+    from datetime import datetime
+
+    bot, fake, me = _bot(ctx)
+    ctx.preferences.set("telegram.recipes", {"maji": "Work for 5 hours on Maji Bills"}, "test")
+    say(bot, me, "/lineup add maji")
+    say(bot, me, "/schedule add daily 21:00 lineup")
+    say(bot, me, "/schedule add daily 22:00 project maji")
+    say(bot, me, "/schedule add daily 23:00 project nothing-saved")
+    say(bot, me, "/schedule on")
+    bot.run_due_schedules(datetime(2026, 12, 15, 21, 1))
+    assert "Line-up 1 of 1: “maji”" in " ".join(fake.texts())
+    started = bot.run_due_schedules(datetime(2026, 12, 15, 22, 1))
+    assert ctx.tasks.get(started[0]).instruction == "Work for 5 hours on Maji Bills"
+    assert bot.run_due_schedules(datetime(2026, 12, 15, 23, 1)) == []
+    assert "no saved project called “nothing-saved”" in last(fake)
+
+
+def test_the_panel_shows_the_line_up(ctx):
+    from deskagent.api.panel import panel_data
+
+    ctx.preferences.set("lineup.items", ["a", "b"], "test")
+    ctx.preferences.set("lineup.state", {"active": True, "index": 1, "task_id": 9,
+                                         "done": [{"index": 0, "task_id": 8, "ok": True}]}, "test")
+    data = panel_data(ctx, None)
+    assert data["lineup"] == {"active": True, "items": [{"name": "a", "state": "done"},
+                                                        {"name": "b", "state": "running"}]}
+
+
+# ───────────── 20.1 ─────────────
+def test_a_file_with_the_same_name_in_another_project_is_not_taken_for_this_one():
+    from pathlib import PureWindowsPath as P
+
+    from deskagent.tools.visible_files import title_shows_file
+
+    target = P(r"C:\Users\kariu\Documents\DeskAgent\boda-sacco\sacco\db.py")
+    assert not title_shows_file("db.py - maji-bills - Visual Studio Code", target)          # task #89's mistake
+    assert not title_shows_file(r"C:\Users\kariu\Documents\DeskAgent\maji-bills\maji\db.py - maji-bills - "
+                                "Visual Studio Code", target)
+    assert title_shows_file("● db.py - boda-sacco - Visual Studio Code", target)
+    assert title_shows_file(r"C:\Users\kariu\Documents\DeskAgent\boda-sacco\sacco\db.py - boda-sacco - "
+                            "Visual Studio Code", target)
+
+
+def test_vs_code_settings_show_full_paths_and_never_block_a_save():
+    from deskagent.tools.visible_code import VSCODE_SETTINGS
+
+    assert "${activeEditorLong}" in VSCODE_SETTINGS["window.title"]
+    assert VSCODE_SETTINGS["files.saveConflictResolution"] == "overwriteFileOnDisk"
+
+
+def test_code_is_pasted_in_vs_code_only_when_switched_on(home, tmp_path):  # noqa: F811
+    from types import SimpleNamespace
+
+    from deskagent.tools import visible_files as vf
+    from tests.fakes import FakeDesktop
+
+    fake = FakeDesktop()
+    handle = fake.add_window("db.py - shop - Visual Studio Code", "code.exe")
+    ctx = _tool_ctx(home, tmp_path, desktop=fake)
+    prefs = {}
+    ctx.code = SimpleNamespace(roots=SimpleNamespace(_prefs=SimpleNamespace(get=lambda k, d=None: prefs.get(k, d))))
+    window = next(w for w in fake.list_windows() if w.handle == handle)
+    code = "def total(rows):\n    return sum(r['amount'] for r in rows)\n"
+    assert not vf.paste_code(ctx, window)                                     # off unless you switch it on
+    prefs[vf.PASTE_KEY] = "paste"
+    assert vf.paste_code(ctx, window)
+    with ctx.desktop_lock.hold("agent"):
+        vf.type_code_lines(ctx, window, code)
+    assert any(e[0] == "paste" for e in fake.log)
+    notepad = fake.add_window("notes.txt - Notepad", "notepad.exe")
+    assert not vf.paste_code(ctx, next(w for w in fake.list_windows() if w.handle == notepad))   # only VS Code
+
+
+def test_paste_check_and_autodiag_commands(ctx):
+    bot, fake, me = _bot(ctx)
+    say(bot, me, "/paste on")
+    assert ctx.preferences.get("typing.code_files") == "paste"
+    say(bot, me, "/paste off")
+    assert ctx.preferences.get("typing.code_files") == "type"
+    say(bot, me, "/check")
+    task = ctx.tasks.list_tasks()[0]
+    assert task.instruction.startswith("Work for 30 minutes on this check project")
+
+
+def test_diagnostics_arrive_by_themselves_after_a_job_with_problems(ctx, monkeypatch, tmp_path):
+    bot, fake, me = _bot(ctx)
+    sent = []
+    monkeypatch.setattr(bot, "send_file", lambda chat, path, caption, *a, **k: sent.append((path, caption)))
+    bot.after_result(5, True, "All done.", me, me, 0)
+    bot.after_result(6, False, "Cancelled: you stopped it", me, me, 0)
+    assert sent == []                                       # a clean job and a job you cancelled send nothing
+    bot.after_result(7, True, "Finished, with 2 problem(s) not solved", me, me, 2)
+    bot.after_result(8, False, "Failed (logic): boom", me, me, 0)
+    assert len(sent) == 2 and "task #7" in sent[0][1] and sent[0][0].name.startswith("deskagent-diagnostics")
+    say(bot, me, "/autodiag off")
+    bot.after_result(9, False, "Failed (logic): boom", me, me, 0)
+    assert len(sent) == 2

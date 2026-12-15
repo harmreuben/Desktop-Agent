@@ -22,6 +22,18 @@ LOG_LINES = 400
 TASKS = 20
 
 
+def _evidence_pictures(ctx, keep: int = 6, most_bytes: int = 3_000_000) -> list[Path]:
+    """The latest pictures kept when a save did not match (20.0.5), newest first, within a size limit."""
+    folder = Path(ctx.settings.resolved_data_dir) / "screenshots" / "evidence"
+    found, total = [], 0
+    for picture in sorted(folder.glob("*.jpg"), reverse=True)[:keep] if folder.is_dir() else []:
+        total += picture.stat().st_size
+        if total > most_bytes:
+            break
+        found.append(picture)
+    return found
+
+
 def _clean_prefs(prefs: dict) -> dict:
     out = {}
     for key, value in prefs.items():
@@ -107,7 +119,12 @@ def build_report(ctx: AppContext, engine=None) -> Path:
                                                          default=str)))
         zf.writestr("tasks.json", redact(json.dumps(_tasks(ctx), indent=2, default=str)))
         zf.writestr("log-tail.txt", redact(_log_tail(ctx)))
+        pictures = _evidence_pictures(ctx)
+        for picture in pictures:
+            zf.write(picture, f"evidence/{picture.name}")
         zf.writestr("README.txt", "DeskAgent diagnostics. API keys, tokens, passwords and PINs are never "
-                                  "included; values that look secret are removed.\n")
+                                  "included; values that look secret are removed.\n"
+                    + (f"evidence/ holds {len(pictures)} picture(s) of the window in front when a saved file was not "
+                       "what was typed (that window only).\n" if pictures else ""))
     ctx.audit.record("diagnostics.created", actor="user", source="desktop", details={"file": path.name})
     return path

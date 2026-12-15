@@ -68,3 +68,28 @@ def read_file(path: Path) -> tuple[str, str]:
     if not NAME.match(name) or not text or len(text) > MAX_TEXT:
         raise PermissionDenied("That recipe file has no usable name or text.")
     return name, text
+
+
+# 20.1: /check — half an hour that uses everything long jobs use. Run it after every update, before any long job.
+CHECK_PROJECT = """Work for 30 minutes on this check project, on screen, at your normal typing speed.
+
+PROJECT: DeskAgent check. Folder: DeskAgent\\deskagent-check (create it if it is not there; if it is, replace the files in it). Python package: check. Standard library only.
+
+RULES
+- Every .py and .md file in VS Code (project folder open), never Notepad.
+- Tests: python -m unittest discover -s tests -t . from the project folder. If they fail, read the error and fix the file it names before running them again.
+- A failed step goes on the fix-later list; carry on.
+- Never claim a stage passed unless a step in this task shows it.
+
+STAGES
+1. Files (6 min): check\\__init__.py with version 1.0.0; check\\db.py with a function totals(rows) that returns the sum of the "amount" of each row; check\\__main__.py that prints the total of three sample rows. DONE WHEN: the three files are saved (read them back).
+2. Tests (6 min): tests\\__init__.py (empty) and tests\\test_db.py with 3 tests of totals (empty list, one row, three rows). DONE WHEN: the test run shows 3 passed.
+3. Replace a file (4 min): write README.md, then write it again with different text. DONE WHEN: reading README.md back shows the second text.
+4. Terminal (3 min): run python -m check. DONE WHEN: it prints the total.
+5. Excel (7 min): open Excel, type Item/Amount with three rows and a SUM formula under them, save as reports\\check.xlsx. DONE WHEN: the file exists.
+6. Checkpoint (2 min): code.checkpoint with the message "check".
+
+FINAL REPORT (exactly this form):
+STAGES: 1 ✓/✗ … 6 ✓/✗, each with the step that showed it
+PROBLEMS: each failed step and its error, one line each
+"""

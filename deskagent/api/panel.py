@@ -39,17 +39,26 @@ def panel_data(ctx, engine) -> dict[str, Any]:
         job = {"id": engine.current_task, "title": title, "asked_minutes": asked,
                "minutes": round((time.monotonic() - started) / 60) if started else None,
                "step": getattr(engine, "current_step", None), "problems": open_items}
-    state = "stopped"
+    state_word = "stopped"
     if engine is not None:
-        state = "paused" if getattr(engine, "paused", False) else ("working" if job else "free")
+        state_word = "paused" if getattr(engine, "paused", False) else ("working" if job else "free")
     tasks = [{"id": t.id, "title": t.title, "status": t.status.value, "finished": t.finished_at,
               "result": (t.result_summary or t.error_message or "")[:240]} for t in ctx.tasks.list_tasks(limit=15)]
     projects = [{"name": p["name"], "status": p["status"], "day": min(p["next"] + 1, p["days"]), "days": p["days"],
                  "at": p["at"], "next": p["parts"][p["next"]] if p["next"] < len(p["parts"]) else ""}
                 for p in (ctx.preferences.get(pj.ITEMS_KEY, {}) or {}).values()]
     recipes = sorted((ctx.preferences.get("telegram.recipes", {}) or {}).keys())
+    from deskagent.sessions import lineup as lu
+
+    lu_state = dict(lu.empty_state(), **(ctx.preferences.get(lu.STATE_KEY, {}) or {}))
+    finished = {d["index"]: d for d in lu_state.get("done", [])}
+    lineup = {"active": bool(lu_state.get("active")), "items": [
+        {"name": name, "state": ("running" if lu_state.get("active") and i == lu_state.get("index") else
+                                 ("done" if finished.get(i, {}).get("ok") else "did not finish") if i in finished
+                                 else "waiting")}
+        for i, name in enumerate(ctx.preferences.get(lu.ITEMS_KEY, []) or [])]}
     me = pc_name(ctx.preferences)
-    pcs = [{"pc": me, "state": state, "task": job["title"] if job else None, "version": __version__, "away": False,
+    pcs = [{"pc": me, "state": state_word, "task": job["title"] if job else None, "version": __version__, "away": False,
             "this": True}]
     if ctx.preferences.get(tm.ON_KEY, False) and ctx.preferences.get(tm.FOLDER_KEY) and ctx.secrets is not None:
         key = ctx.secrets.get(tm.KEY_NAME)
@@ -57,8 +66,8 @@ def panel_data(ctx, engine) -> dict[str, Any]:
             team = tm.Team(Path(ctx.preferences.get(tm.FOLDER_KEY)), key, me)
             pcs += [{"pc": s["pc"], "state": s.get("state"), "task": s.get("task"), "version": s.get("version"),
                      "away": s.get("away"), "this": False} for s in team.statuses() if s.get("pc") != me]
-    return {"pc": me, "version": __version__, "state": state, "job": job, "tasks": tasks, "projects": projects,
-            "recipes": recipes, "pcs": pcs}
+    return {"pc": me, "version": __version__, "state": state_word, "job": job,
+            "tasks": tasks, "projects": projects, "recipes": recipes, "pcs": pcs, "lineup": lineup}
 
 
 PAGE = """<!DOCTYPE html>
@@ -92,7 +101,8 @@ background:var(--accent)}
 <p><label><input type="checkbox" id="screen" checked> on screen</label> <button id="send">Start</button></p></section>
 <section><h2>Recent tasks</h2><div id="tasks"></div></section>
 <section><h2>Projects</h2><div id="projects" class="muted"></div></section>
-<section><h2>Recipes</h2><div id="recipes" class="muted"></div></section>
+<section><h2>Saved projects</h2><div id="recipes" class="muted"></div></section>
+<section><h2>Line-up</h2><div id="lineup" class="muted"></div></section>
 </main>
 <script>
 const token = new URLSearchParams(location.hash.slice(1)).get("t") || "";
@@ -127,6 +137,10 @@ async function load() {
     document.getElementById("projects").innerHTML = rows(d.projects, p => `<div class="row"><span>${esc(p.name)}
       <br><span class="muted">next: ${esc(p.next)}</span></span><span class="${esc(p.status)}">${esc(p.status)} · day
       ${p.day}/${p.days} at ${esc(p.at)}</span></div>`);
+    document.getElementById("lineup").innerHTML = (d.lineup.active ? '<div class="working">running</div>' :
+      '<div class="muted">stopped (start it with /lineup start)</div>') + rows(d.lineup.items, (it, i) =>
+      `<div class="row"><span>${i + 1}. ${esc(it.name)}</span><span class="${it.state === "done" ? "done" :
+      it.state === "running" ? "working" : it.state === "waiting" ? "queued" : "failed"}">${esc(it.state)}</span></div>`);
     document.getElementById("recipes").innerHTML = rows(d.recipes, r => `<div class="row"><span>${esc(r)}</span>
       <button class="ghost" onclick="runRecipe('${esc(r)}')">Run</button></div>`);
   } catch (e) { document.getElementById("err").textContent = e.message; }

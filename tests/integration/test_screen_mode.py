@@ -612,7 +612,9 @@ class CodingWindows(TypingWindows):
                 self.active = self.saving
                 self.docs[self.saving]["path"] = target
                 target.write_text(self.docs[self.saving]["text"], encoding="utf-8")
-                self.windows[self.saving]["title"] = f"{target.name} - Visual Studio Code"
+                # Like VS Code's default title: the file's name, then the open folder's name, then the app.
+                rest = self.windows[self.saving]["title"].split(" - ", 1)
+                self.windows[self.saving]["title"] = f"{target.name} - {rest[1] if len(rest) > 1 else 'Visual Studio Code'}"
                 return
             if keys == ["ctrl", "g"] and doc is not None:
                 FakeDesktop.press(self, keys)
